@@ -1,0 +1,59 @@
+namespace bloinker
+
+priv struct Raw { text: str }
+impl Slot for Raw { fn slot(v: Self, mut out: str) { out.push(v.text) } }
+
+@derive(Template)
+@bloinker.Template(text: "[{a}] {b}!")
+priv struct Greeting { a: Raw, b: Raw }
+
+test "a derived template fills its placeholders" {
+    assert render(Greeting { a: Raw { text: "x" }, b: Raw { text: "y" } }) == "[x] y!"
+}
+
+test "malformed templates are refused" {
+    for bad in ["{a", "a}", "{}", "{a{b}}"] {
+        assert (try parse_template(bad)).is_err()
+    }
+    assert parse_template("{a}/b")? == [.Field("a"), .Text("/b")]
+}
+
+@derive(View)
+priv struct Inner { name: str, @bloinker.View(role: "flag", label: "New") fresh: bool }
+
+@derive(View)
+@bloinker.View(tag: "li", class: "row", action: "DELETE /x/{id}", button: "Drop & go")
+priv struct Outer {
+    @bloinker.View(role: "skip") id: u64
+    @bloinker.View(link: "/x/{id}?a&b") title: str
+    @bloinker.View(role: "clock") length: u64
+    @bloinker.View(role: "view") inner: Inner
+}
+
+test "a derived view escapes values, fills links and nests" {
+    let v = Outer { id: 4, title: "<i>\"&'", length: 247, inner: Inner { name: "n", fresh: true } }
+    assert view(v) == "<li class=\"row\"><a class=\"title\" href=\"/x/4?a&amp;b\">&lt;i&gt;&quot;&amp;&#39;</a><span class=\"length\">4:07</span><span class=\"name\">n</span><span class=\"flag fresh\">New</span><button type=\"button\" data-do=\"DELETE /x/4\">Drop &amp; go</button></li>"
+}
+
+@derive(View)
+priv struct Sleeve { @bloinker.View(role: "skip") id: u64, @bloinker.View(role: "cover", link: "/x/{id}") art: str }
+
+test "a cover can be a link" {
+    assert view(Sleeve { id: 4, art: "" }) == "<article class=\"\"><a class=\"open\" tabindex=\"-1\" aria-hidden=\"true\" href=\"/x/4\"><span class=\"cover\"></span></a></article>"
+}
+
+test "escaped text never holds markup" (seed: u64, mut random: std.Tape) {
+    let out = ""
+    push_escaped(mut out, random.utf8(60))
+    assert !out.contains("<") && !out.contains(">") && !out.contains("\"") && !out.contains("'")
+}
+
+@derive(Csv, Eq, Show)
+priv struct Line { @bloinker.Csv(column: 2) names: Vec<str>, @bloinker.Csv(column: 0) title: str, @bloinker.Csv(column: 1) size: u64 }
+
+test "a derived reader takes its columns from quoted CSV" {
+    let rows = parse_csv("\"a, \"\"b\"\"\nc\",12,\"Earth\\, Wind,Fire\"\r\nx")
+    assert rows.len() == 2
+    assert Csv.from_row<Line>(rows[0]) == Line { names: ["Earth, Wind", "Fire"], title: "a, \"b\"\nc", size: 12 }
+    assert Csv.from_row<Line>(rows[1]) == Line { names: [], title: "x", size: 0 }
+}

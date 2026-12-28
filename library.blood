@@ -1,0 +1,163 @@
+/// Where a track is stored and which tags it gets.
+namespace bloinker
+
+/// Text that is safe as one path component.
+pub struct PathPart { pub text: str }
+
+/// A disc or track number, padded to two digits.
+@derive(Copy)
+pub struct Padded { pub n: u64 }
+
+/// Leaves room for the extension and a temporary suffix within the usual 255-byte limit.
+priv const MAX_PART_BYTES: u64 = 200
+
+pub fn safe_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let spaced = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= ' ' {
+            if !spaced { out.push_byte(' ') }
+            spaced = true
+            continue
+        }
+        spaced = false
+        out.push_byte(match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | 127 => '_'
+            _ => c
+        })
+    }
+    let text = out.to_str() ?? ""
+    if text.len() > MAX_PART_BYTES { text = text[0..text.floor_char_boundary(MAX_PART_BYTES)].clone() }
+    text = text.trim().clone()
+    // `.` and `..` would leave the library, and a leading dot hides the file.
+    if text.is_empty() || text.starts_with(".") { text = "_$text" }
+    text
+}
+
+impl Slot for PathPart { fn slot(v: Self, mut out: str) { out.push(safe_name(v.text)) } }
+impl Slot for Padded {
+    fn slot(v: Self, mut out: str) {
+        if v.n < 10 { out.push("0") }
+        out.push("${v.n}")
+    }
+}
+
+/// The library layout. Change the text and the compiler checks it against the fields.
+@derive(Template)
+@bloinker.Template(text: "{artist}/{album}/{disc}.{track} - {title}")
+pub struct TrackPath {
+    pub artist: PathPart
+    pub album: PathPart
+    pub disc: Padded
+    pub track: Padded
+    pub title: PathPart
+}
+
+/// One tag, as `ffmpeg -metadata key=value` takes it.
+@derive(Eq, Show)
+pub struct Tag { pub key: str, pub value: str }
+
+/// What the tags need to know about the album.
+pub struct AlbumInfo { pub album: Album, pub genres: Vec<str> }
+
+/// The path below the music directory, without an extension.
+pub fn track_path(t: Track, info: AlbumInfo) -> str {
+    let title = if t.album.is_empty() { t.title } else { t.album }
+    render(TrackPath {
+        artist: PathPart { text: info.album.artist.clone() }
+        album: PathPart { text: title.clone() }
+        disc: Padded { n: t.disc }
+        track: Padded { n: t.track }
+        title: PathPart { text: t.title.clone() }
+    })
+}
+
+/// The tags in the file. What is not known is left out.
+pub fn audio_tags(t: Track, info: AlbumInfo) -> Vec<Tag> {
+    let all: Vec<Tag> = [
+        Tag { key: "title", value: t.title.clone() },
+        Tag { key: "artist", value: t.artist.clone() },
+        Tag { key: "album", value: t.album.clone() },
+        Tag { key: "album_artist", value: info.album.artist.clone() },
+        Tag { key: "date", value: info.album.released.clone() },
+        Tag { key: "genre", value: std.text.join(info.genres, ", ") },
+        Tag { key: "track", value: if t.track == 0 { "" } else { "${t.track}" } },
+        Tag { key: "disc", value: if t.disc == 0 { "" } else { "${t.disc}" } },
+        Tag { key: "copyright", value: info.album.copyright.clone() },
+        Tag { key: "explicit", value: if t.explicit { "true" } else { "false" } },
+    ]
+    [tag.clone() for tag in all if !tag.value.is_empty()]
+}
+
+/// One ffmpeg run, from `audio` to `output`.
+pub struct Encode {
+    pub audio: str
+    pub output: str
+    /// An image to embed, or empty for none.
+    pub cover: str = ""
+}
+
+pub fn ffmpeg_args(e: Encode, tags: Vec<Tag>) -> Vec<str> {
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-i", e.audio.clone()]
+    if e.cover.is_empty() {
+        for a in ["-map", "0:a"] { args.push(a.clone()) }
+    } else {
+        for a in ["-i", e.cover.clone(), "-map", "0:a", "-map", "1:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"] {
+            args.push(a.clone())
+        }
+    }
+    args.push("-c:a")
+    args.push("copy")
+    for tag in tags {
+        args.push("-metadata")
+        args.push("${tag.key}=${tag.value}")
+    }
+    args.push(e.output.clone())
+    args
+}
+
+pub fn is_audio(name: str) -> bool {
+    let low = name.lower()
+    low.ends_with(".flac") || low.ends_with(".mp3") || low.ends_with(".m4a") || low.ends_with(".mp4")
+}
+
+/// The names of the audio files in `dir`. None when it does not exist.
+pub fn audio_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(dir) ?? []
+    [e.name.clone() for e in all if is_audio(e.name) && !e.name.starts_with(".")]
+}
+
+/// Whether a file for `t` exists, below its own artist or `album_artist`.
+priv fn owns(music: str, album_artist: str, t: Track) -> bool needs { std.sys.Fs } {
+    for artist in [album_artist.clone(), t.artist.clone()] {
+        if artist.is_empty() { continue }
+        let info = AlbumInfo { album: Album { id: "", title: "", artist: artist.clone() }, genres: [] }
+        let path = std.path.join(music, track_path(t, info))
+        for kind in ["flac", "mp3", "m4a", "mp4"] { if std.sys.Fs.exists("$path.$kind") ?? false { return true } }
+    }
+    false
+}
+
+/// The same tracks, with the ones in the library marked.
+pub fn mark_tracks(music: str, album_artist: str, tracks: Vec<Track>) -> Vec<Track> needs { std.sys.Fs } {
+    let out = tracks.clone()
+    for t in mut out { t.owned = owns(music, album_artist, t) }
+    out
+}
+
+/// The same albums, with the ones that have any file in the library marked.
+pub fn mark_albums(music: str, albums: Vec<Album>) -> Vec<Album> needs { std.sys.Fs } {
+    let out = albums.clone()
+    for a in mut out {
+        let dir = std.path.join(std.path.join(music, safe_name(a.artist)), safe_name(a.title))
+        a.owned = audio_in(dir).len() > 0
+    }
+    out
+}
+
+/// The other audio files in `dir` with the same disc and track number as `name`.
+pub fn older_files(dir: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let number = match (try std.text.split_once(name, " - ")) { .Ok(parts) => "${parts.before} - ", .Err(_) => return [] }
+    [f.clone() for f in audio_in(dir) if f != name && f.starts_with(number)]
+}

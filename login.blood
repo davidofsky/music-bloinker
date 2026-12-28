@@ -1,0 +1,250 @@
+/// The login, through an OpenID Connect provider such as Pocket ID, Authentik or Keycloak.
+/// It stands in front of the whole app: without a session nothing else is reached.
+///
+/// This is the authorization code flow with PKCE, `state` and `nonce`. The id token comes straight
+/// from the provider over TLS, so its signature does not have to be checked (OpenID Connect Core
+/// 3.1.3.7, step 6). What it says is checked.
+namespace bloinker
+
+pub struct Oidc {
+    /// Where Bloinker is reached, such as `https://music.example.com`.
+    pub url: str
+    /// Signs the cookies.
+    pub secret: str
+    pub issuer: str
+    pub client_id: str
+    pub client_secret: str
+}
+
+priv fn without_slash(url: str) -> str {
+    let out = url.trim().clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// The login in the settings, or nothing when none is wanted. Half a login is an error, because
+/// leaving the door open would be the wrong guess.
+pub fn oidc_of(s: Settings) -> Option<Oidc> fails { Failure } {
+    let needed: Vec<(str, str)> = [
+        ("AUTH_OIDC_ISSUER", s.auth_oidc_issuer.clone()), ("AUTH_OIDC_CLIENT_ID", s.auth_oidc_client_id.clone())
+        ("AUTH_OIDC_CLIENT_SECRET", s.auth_oidc_client_secret.clone()), ("AUTH_URL", s.auth_url.clone()), ("AUTH_SECRET", s.auth_secret.clone())
+    ]
+    let missing: Vec<str> = [n.0.clone() for n in needed if n.1.trim().is_empty()]
+    if missing.len() == needed.len() { return .None }
+    if missing.len() > 0 { fail Failure { reason: "the login also needs ${std.text.join(missing, ", ")}" } }
+    if s.auth_secret.len() < 32 { fail Failure { reason: "AUTH_SECRET is too short. Make one with: openssl rand -base64 32" } }
+    for (name, url) in [("AUTH_URL", s.auth_url.clone()), ("AUTH_OIDC_ISSUER", s.auth_oidc_issuer.clone())] {
+        if !url.starts_with("https://") && !url.starts_with("http://") { fail Failure { reason: "$name must start with https://" } }
+    }
+    .Some(Oidc {
+        url: without_slash(s.auth_url), secret: s.auth_secret.clone(), issuer: without_slash(s.auth_oidc_issuer)
+        client_id: s.auth_oidc_client_id.clone(), client_secret: s.auth_oidc_client_secret.clone()
+    })
+}
+
+/// What a provider says about itself.
+@derive(std.Json)
+pub struct Provider {
+    pub issuer: str
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    pub token_endpoint_auth_methods_supported: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+pub struct TokenAnswer { pub id_token: Option<str> = .None }
+
+/// The parts of an id token that are checked.
+@derive(std.Json)
+pub struct Claims {
+    pub iss: str = ""
+    pub sub: str = ""
+    /// One client, or a list of them.
+    pub aud: std.json.Value
+    pub azp: Option<str> = .None
+    pub exp: f64 = 0.0
+    pub nonce: Option<str> = .None
+}
+
+@derive(http.Api)
+pub service OidcProvider {
+    @http.get(path: "/.well-known/openid-configuration")
+    fn about() -> Provider
+}
+
+priv const SESSION: str = "bloinker-session"
+priv const ATTEMPT: str = "bloinker-login"
+priv const CALLBACK: str = "/api/auth/callback/oidc"
+priv const SESSION_SECONDS: i64 = 2_592_000
+priv const ATTEMPT_SECONDS: i64 = 600
+
+priv fn seconds_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Only a path on this site, so that a link to the login cannot lead somewhere else afterwards.
+pub fn safe_path(to: str) -> str {
+    let odd = for i in 0..to.len() { if to.byte(i) <= ' ' || to.byte(i) == '\\' || to.byte(i) >= 127 { break true } } else { false }
+    if odd || !to.starts_with("/") || to.starts_with("//") || to.starts_with("/login") || to.starts_with("/api/") { "/" } else { to.clone() }
+}
+
+/// A value for one login that only this server can work out, so it does not have to be kept.
+priv fn derived(o: Oidc, purpose: str, state: str) -> str {
+    let mac = std.crypto.hmac_sha256(o.secret, "$purpose|$state")
+    std.enc.base64_str(mac, .UrlNoPad)
+}
+
+priv fn form(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in pairs {
+        if !out.is_empty() { out.push("&") }
+        out.push("$name=")
+        std.enc.push_percent(mut out, value, .Component)
+    }
+    out
+}
+
+priv fn field(pairs: Vec<(str, str)>, name: str) -> Option<str> { http.Form.get_cloned(pairs, name) }
+
+priv fn cookie(o: Oidc, name: str, value: str, path: str, seconds: i64) -> str {
+    let options = http.CookieOptions { secure: o.url.starts_with("https://"), path: path.clone(), max_age: .Some(seconds.to_u64()) }
+    http.Cookie.format(name, value, options) ?? ""
+}
+
+/// The words after `kind` in a cookie of ours that is still valid.
+priv fn read_cookie(o: Oidc, header: str, name: str, kind: str) -> Option<str> needs { std.sys.Clock } {
+    let signed = http.Cookie.get(header, name) ?? return .None
+    let payload = http.Cookie.verify(o.secret, signed) ?? return .None
+    let parts: Vec<str> = [p.clone() for p in payload.splitn("|", 3)]
+    if parts.len() != 3 || parts[0] != kind { return .None }
+    let until = std.num.parse_i64(parts[1]) ?? 0
+    if until <= seconds_now() { .None } else { .Some(parts[2].clone()) }
+}
+
+priv fn provider_of(o: Oidc) -> Provider needs { http.Client } fails { Failure } {
+    let about = provide { http.Call.FromClient } {
+        OidcProvider.Http.Client { base: o.issuer.clone() }.about() catch { e => fail Failure { reason: "the provider did not answer: ${e.describe()}" } }
+    }
+    if without_slash(about.issuer) != o.issuer { fail Failure { reason: "the provider calls itself ${about.issuer}, not ${o.issuer}" } }
+    if o.issuer.starts_with("https://") && !(about.token_endpoint.starts_with("https://") && about.authorization_endpoint.starts_with("https://")) {
+        fail Failure { reason: "the provider wants to go on without https" }
+    }
+    about
+}
+
+/// Sends the browser to the provider.
+priv fn begin(o: Oidc, to: str) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let provider = provider_of(o)?
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail Failure { reason: "the system gave no random numbers" } }
+    let state = std.enc.base64_str(bytes, .UrlNoPad)
+    let challenge = std.crypto.sha256(derived(o, "pkce", state))
+    let query = form([
+        ("response_type", "code"), ("client_id", o.client_id.clone()), ("redirect_uri", "${o.url}$CALLBACK"), ("scope", "openid")
+        ("state", state.clone()), ("nonce", derived(o, "nonce", state))
+        ("code_challenge", std.enc.base64_str(challenge, .UrlNoPad)), ("code_challenge_method", "S256")
+    ])
+    let mark = if provider.authorization_endpoint.contains("?") { "&" } else { "?" }
+    let attempt = http.Cookie.sign(o.secret, "login|${seconds_now() + ATTEMPT_SECONDS}|$state|${safe_path(to)}")
+    http.Response.empty(303).with_header("Location", "${provider.authorization_endpoint}$mark$query")
+        .with_added_header("Set-Cookie", cookie(o, ATTEMPT, attempt, "/api/auth", ATTEMPT_SECONDS))
+}
+
+/// Fails unless `token` is meant for us, for this login and for now.
+pub fn check_token(o: Oidc, issuer: str, token: str, nonce: str, now: i64) fails { Failure } {
+    let parts: Vec<str> = [p.clone() for p in token.split(".")]
+    if parts.len() != 3 { fail Failure { reason: "the id token is not one" } }
+    let body = std.enc.base64_decode_vec(parts[1], .UrlNoPad) catch { _ => fail Failure { reason: "the id token is unreadable" } }
+    let said = std.json.decode_bytes<Claims>(body) catch { _ => fail Failure { reason: "the id token is unreadable" } }
+    let audience: Vec<str> = match said.aud {
+        .Str { value } => [value.clone()]
+        .List { items } => [items[i].as_str() ?? "" for i in 0..items.len()]
+        _ => []
+    }
+    if said.iss != issuer { fail Failure { reason: "the id token is from someone else" } }
+    if !audience.contains(o.client_id) { fail Failure { reason: "the id token is for another app" } }
+    if audience.len() > 1 && (said.azp.clone() ?? "") != o.client_id { fail Failure { reason: "the id token is for another app" } }
+    if said.exp <= now.to_f64() { fail Failure { reason: "the id token has expired" } }
+    if !std.crypto.ct_eq((said.nonce.clone() ?? ""), nonce) { fail Failure { reason: "the id token is from another login" } }
+    if said.sub.is_empty() { fail Failure { reason: "the id token names nobody" } }
+}
+
+/// The browser is back: trades the code for an id token, and that for a session.
+priv fn finish(o: Oidc, query: str, cookies: str) -> http.Response needs { http.Client, std.sys.Clock } fails { Failure } {
+    let given = http.Form.parse(query)
+    let attempt = read_cookie(o, cookies, ATTEMPT, "login") ?? fail Failure { reason: "it took too long, or started in another browser" }
+    let halves: Vec<str> = [p.clone() for p in attempt.splitn("|", 2)]
+    let state = halves[0].clone()
+    let back = field(given, "state") ?? ""
+    if halves.len() != 2 || !std.crypto.ct_eq(back, state) { fail Failure { reason: "the answer belongs to another login" } }
+    if field(given, "error") is .Some(e) { fail Failure { reason: "the provider says $e" } }
+    let code = field(given, "code") ?? fail Failure { reason: "the provider sent no code" }
+
+    let provider = provider_of(o)?
+    let fields: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"), ("code", code), ("redirect_uri", "${o.url}$CALLBACK"), ("code_verifier", derived(o, "pkce", state))
+    ]
+    let ways = provider.token_endpoint_auth_methods_supported.clone() ?? ["client_secret_basic"]
+    let basic = ways.contains("client_secret_basic") || !ways.contains("client_secret_post")
+    if !basic {
+        fields.push(("client_id", o.client_id.clone()))
+        fields.push(("client_secret", o.client_secret.clone()))
+    }
+    let req = http.ClientRequest.post(provider.token_endpoint).with_text_body(form(fields))
+    let login = ""
+    if basic {
+        let who = ""
+        std.enc.push_percent(mut who, o.client_id, .Component)
+        who.push(":")
+        std.enc.push_percent(mut who, o.client_secret, .Component)
+        login = "Basic ${std.enc.base64_str(who, .Standard)}"
+    }
+    req = try {
+        let plain = req.with_header("Content-Type", "application/x-www-form-urlencoded")?.with_header("Accept", "application/json")?
+        if basic { plain.with_header("Authorization", login)? } else { plain }
+    } catch { _ => fail Failure { reason: "the request to the provider could not be made" } }
+    let reply = http.Client.execute(req) catch { e => fail Failure { reason: "the provider did not answer: ${e.describe()}" } }
+    if reply.status != 200 { fail Failure { reason: "the provider refused the code with ${reply.status}. Are the client id and secret right?" } }
+    let answer = std.json.decode_bytes<TokenAnswer>(reply.body) catch { _ => fail Failure { reason: "the provider sent something unreadable" } }
+    let now = seconds_now()
+    check_token(o, provider.issuer, answer.id_token ?? "", derived(o, "nonce", state), now)?
+
+    let session = http.Cookie.sign(o.secret, "session|${now + SESSION_SECONDS}|")
+    http.Response.empty(303).with_header("Location", safe_path(halves[1]))
+        .with_added_header("Set-Cookie", cookie(o, SESSION, session, "/", SESSION_SECONDS))
+        .with_added_header("Set-Cookie", cookie(o, ATTEMPT, "", "/api/auth", 0))
+}
+
+/// Puts the login in front of the app. Without `login` everything passes.
+pub layer Guard(login: Option<Oidc>): http.App
+    needs { http.App, http.Client, Log, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let .Some(o) = login else { return http.App.handle(mut req) }
+        let path = std.text.from_utf8_lossy(req.path())
+        let query = std.text.from_utf8_lossy(req.query())
+        let cookies = req.header("Cookie") ?? ""
+        let is_get = req.method() is .Get
+        let known = read_cookie(o, cookies, SESSION, "session") is .Some(_)
+        let wanted = http.Form.parse(query)
+        let answer = if is_get && path == "/login" {
+            if known { http.Response.empty(303).with_header("Location", "/") } else {
+                http.Response.text(200, login_html(safe_path(field(wanted, "to") ?? "/"), field(wanted, "failed") is .Some(_))).with_content_type("text/html; charset=utf-8")
+            }
+        } else if is_get && (path == "/login/start" || path == CALLBACK) {
+            try { if path == CALLBACK { finish(o, query, cookies)? } else { begin(o, field(wanted, "to") ?? "/")? } } catch {
+                Failure { reason } => {
+                    log("Login failed: $reason")
+                    http.Response.empty(303).with_header("Location", "/login?failed=1")
+                }
+            }
+        } else if known {
+            return http.App.handle(mut req)
+        } else if is_get && (req.header("Accept") ?? "").contains("text/html") {
+            let to = if query.is_empty() { path } else { "$path?$query" }
+            http.Response.empty(303).with_header("Location", "/login?${form([("to", to)])}")
+        } else {
+            http.Response.text(401, "Log in first.")
+        }
+        answer.with_header("Cache-Control", "no-store")
+    }
+}

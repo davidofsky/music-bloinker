@@ -1,0 +1,137 @@
+/// Finds the track someone means among search results, although titles are written in many ways.
+namespace bloinker
+
+/// A song looked for by name: from a playlist, or suggested by ListenBrainz.
+@derive(Eq, Show)
+pub struct Wanted {
+    pub title: str
+    pub artists: Vec<str>
+    /// Empty when any release will do.
+    pub album: str = ""
+    /// Zero when unknown.
+    pub seconds: u64 = 0
+    /// Why it is suggested.
+    pub reason: str = ""
+}
+
+/// Each letter with the accented ones that count as the same.
+priv const ACCENTS: str = "aàáâãäåāăą cçćč dďđ eèéêëēęě gğģ iìíîïīįı kķ lĺľł nñńņň oòóôõöøōő rŕř sśşšș tťţț uùúûüūůűų yýÿ zźżž"
+/// Words that say which edition a title is. The song is the same without them.
+priv const EDITION: str = "remaster remastered edit mono stereo deluxe explicit clean bonus feat ft featuring with version"
+/// Words that make it another recording.
+priv const VARIANT: str = "live remix acoustic instrumental karaoke demo cover sped slowed reverb"
+
+priv fn without_accent(c: std.text.Char) -> std.text.Char {
+    if c < 128 { return c }
+    for group in ACCENTS.split(" ") {
+        let base: std.text.Char = c
+        let first = true
+        for other in group.chars() {
+            if first {
+                base = other
+                first = false
+            } else if other == c {
+                return base
+            }
+        }
+    }
+    c
+}
+
+/// Lower case, without accents and punctuation, one space between words. Every script counts.
+pub fn plain_words(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.replace("&", " and ").lower().chars() {
+        // A combining accent belongs to the letter before it.
+        if c >= 0x300 && c <= 0x36f { continue }
+        if !std.text.is_alphanumeric(c) {
+            gap = true
+            continue
+        }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        std.text.push_char(mut out, without_accent(c))
+    }
+    out
+}
+
+priv fn has_word_of(text: str, words: str) -> bool {
+    let list = words.split(" ")
+    for word in plain_words(text).split(" ") { if list.contains(word) { return true } }
+    false
+}
+
+/// `title` without the parts in brackets for which `drop` is true, and without such a ` - ending`.
+priv fn trimmed_title(title: str, drop: str -> bool) -> str {
+    let out = ""
+    let inner = ""
+    let inside = false
+    for c in title.chars() {
+        if c == '(' || c == '[' {
+            inside = true
+            inner = ""
+        } else if inside && (c == ')' || c == ']') {
+            inside = false
+            if !drop(inner) { out.push("($inner)") }
+        } else if inside {
+            std.text.push_char(mut inner, c)
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    if inside { out.push("($inner") }
+    match (try std.text.split_once(out, " - ")) {
+        .Ok(parts) => if drop(parts.after) { parts.before.clone() } else { out }
+        .Err(_) => out
+    }
+}
+
+/// `Song (Remastered) - Radio Edit` equals `song`, but `Song (Live)` does not.
+pub fn norm_title(title: str) -> str {
+    let short = plain_words(trimmed_title(title, { part => has_word_of(part, EDITION) && !has_word_of(part, VARIANT) }))
+    if short.is_empty() { title.lower().trim() } else { short }
+}
+
+pub fn norm_artist(name: str) -> str {
+    let words = plain_words(name)
+    for mark in [" feat ", " ft ", " featuring "] {
+        if (try std.text.split_once(words, mark)) is .Ok(parts) { words = parts.before.clone() }
+    }
+    if words.starts_with("the ") { words = words[4..].clone() }
+    if words.is_empty() { name.lower().trim() } else { words }
+}
+
+/// What to search for: titles are found more easily without brackets.
+pub fn search_words(w: Wanted) -> str {
+    let title = trimmed_title(w.title, { part => part.len() > 0 }).trim()
+    let artist = if w.artists.len() > 0 { w.artists[0].clone() } else { "" }
+    "$artist ${if title.is_empty() { w.title.clone() } else { title }}".trim()
+}
+
+pub fn same_album(a: str, b: str) -> bool { !a.is_empty() && !b.is_empty() && norm_title(a) == norm_title(b) }
+
+/// The best result with the same title and artist. A live version or remix only when asked for.
+pub fn best_match(results: Vec<Track>, w: Wanted) -> Option<Track> {
+    let title = norm_title(w.title)
+    let artists: Vec<str> = [norm_artist(a) for a in w.artists]
+    let variant = has_word_of(w.title, VARIANT)
+    let best: Option<Track> = .None
+    let best_score: u64 = 0
+    for t in results {
+        if norm_title(t.title) != title || has_word_of(t.title, VARIANT) != variant { continue }
+        let artist = norm_artist(t.artist)
+        let known = for a in artists { if a == artist || a.starts_with("$artist ") { break true } } else { false }
+        if artist.is_empty() || !known { continue }
+        let off = if t.duration > w.seconds { t.duration - w.seconds } else { w.seconds - t.duration }
+        // The right album counts more than the right length.
+        let score: u64 = 1
+        if same_album(t.album, w.album) { score += 4 }
+        if w.seconds > 0 && off <= 3 { score += 1 }
+        if score > best_score {
+            best_score = score
+            best = .Some(t.clone())
+        }
+    }
+    best
+}

@@ -1,0 +1,95 @@
+/// What the app and its API exchange, and how each of them looks on the page.
+namespace bloinker
+
+@derive(std.Json, Eq, Show, View)
+@bloinker.View(class: "track", play: "/preview/{id}", action: "PUT /api/queue/tracks/{id}?album={album_id}", button: "Yoink")
+pub struct Track {
+    @bloinker.View(role: "barcode") pub id: str
+    pub title: str
+    @bloinker.View(link: "/artists/{artist_id}") pub artist: str
+    @bloinker.View(role: "skip") pub artist_id: str = "0"
+    @bloinker.View(link: "/albums/{album_id}") pub album: str = ""
+    @bloinker.View(role: "skip") pub album_id: str = ""
+    @bloinker.View(role: "cover", link: "/albums/{album_id}") pub cover: str = ""
+    @bloinker.View(class: "number") pub track: u64 = 0
+    @bloinker.View(role: "skip") pub disc: u64 = 0
+    @bloinker.View(role: "clock") pub duration: u64 = 0
+    @bloinker.View(role: "flag", label: "Explicit") pub explicit: bool = false
+    @bloinker.View(role: "flag", label: "In library") pub owned: bool = false
+    /// Why it is suggested, or how it differs from what was asked for.
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show, View)
+@bloinker.View(class: "card", action: "PUT /api/queue/albums/{id}", button: "Yoink album")
+pub struct Album {
+    @bloinker.View(role: "barcode") pub id: str
+    @bloinker.View(link: "/albums/{id}") pub title: str
+    @bloinker.View(link: "/artists/{artist_id}") pub artist: str
+    @bloinker.View(role: "skip") pub artist_id: str = "0"
+    pub released: str = ""
+    @bloinker.View(role: "cover", link: "/albums/{id}") pub cover: str = ""
+    pub copyright: str = ""
+    @bloinker.View(role: "flag", label: "In library") pub owned: bool = false
+}
+
+@derive(std.Json, Eq, Show, View)
+@bloinker.View(class: "card")
+pub struct Artist {
+    @bloinker.View(role: "barcode") pub id: str
+    @bloinker.View(class: "title", link: "/artists/{id}") pub name: str
+    @bloinker.View(role: "cover", link: "/artists/{id}") pub cover: str = ""
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum JobState { Waiting, Working, Done, Failed }
+
+@derive(std.Json, Eq, Show, View)
+@bloinker.View(class: "job", action: "DELETE /api/queue/{id}", button: "Remove")
+pub struct Job {
+    @bloinker.View(role: "skip") pub id: u64
+    @bloinker.View(role: "view") pub track: Track
+    pub state: JobState = .Waiting
+    /// Why it failed.
+    pub note: str = ""
+}
+
+impl Html for JobState {
+    fn html(v: Self, mut out: str) {
+        let name = match v { .Waiting => "Waiting", .Working => "Working", .Done => "Done", .Failed => "Failed" }
+        // The style sheet looks for the class.
+        out.push("<b class=\"$name\">$name</b>")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Tracks, Albums, Artists }
+
+impl Choice for Kind {
+    fn options() -> Vec<str> { ["albums", "tracks", "artists"] }
+    fn chosen(v: Self) -> str {
+        match v { .Tracks => "tracks", .Albums => "albums", .Artists => "artists" }
+    }
+}
+
+/// The search form.
+@derive(View)
+@bloinker.View(tag: "form", class: "search", action: "GET /", button: "Search")
+pub struct Search {
+    @bloinker.View(role: "input", label: "Artist, title or album") pub q: str = ""
+    @bloinker.View(role: "choice", label: "Search for") pub kind: Kind = .Albums
+}
+
+/// The form of the Discover page.
+@derive(View)
+@bloinker.View(tag: "form", class: "ask", action: "GET /discover", button: "Find music")
+pub struct Listener { @bloinker.View(role: "input", label: "ListenBrainz username") pub user: str = "" }
+
+/// A song of a playlist that no source has.
+@derive(View)
+@bloinker.View(tag: "li", class: "lost")
+pub struct Lost { pub title: str, pub artist: str }
+
+@derive(View)
+@bloinker.View(tag: "li", class: "line")
+pub struct LogLine { pub text: str }

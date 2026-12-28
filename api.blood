@@ -1,0 +1,323 @@
+/// Our own HTTP API. The router, the typed client and the parameter parsing are all derived.
+namespace bloinker
+
+/// The answer when no source could be reached: status 502 with the reason.
+@derive(Eq, Show)
+pub struct Upstream { pub reason: str }
+
+impl http.Status for Upstream {
+    fn status(_e: Self) -> u16 { 502 }
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct Queued { pub added: u64 }
+
+/// The hunt for an imported playlist, or what is wrong with the file.
+@derive(std.Json, Eq, Show)
+pub struct Imported { pub hunt: u64 = 0, pub problem: str = "" }
+
+@derive(http.Api)
+pub service Api {
+    /// The search page. Without `q` it is empty.
+    @http.get(path: "/")
+    @http.query_params(q, kind)
+    fn page(q: Option<str>, kind: Option<str>) -> http.Response
+
+    @http.get(path: "/albums/{id}")
+    fn album_page(id: str) -> http.Response
+
+    /// `tab` is "similar" for the artists that are like this one.
+    @http.get(path: "/artists/{id}")
+    @http.query_params(tab)
+    fn artist_page(id: str, tab: Option<str>) -> http.Response
+
+    /// Asks for a ListenBrainz user, or goes to the hunt for that user.
+    @http.get(path: "/discover")
+    @http.query_params(user)
+    fn discover_page(user: Option<str>) -> http.Response
+
+    @http.get(path: "/import")
+    fn import_page() -> http.Response
+
+    /// Songs that are being looked up: suggestions or a playlist.
+    @http.get(path: "/hunts/{id}")
+    fn hunt_page(id: u64) -> http.Response
+
+    @http.get(path: "/hunts/{id}/part")
+    fn hunt_part(id: u64) -> http.Response
+
+    @http.get(path: "/log")
+    fn log_page() -> http.Response
+
+    @http.get(path: "/log/part")
+    fn log_part() -> http.Response
+
+    /// Sends the browser on to the source's own server for the sound.
+    @http.get(path: "/preview/{id}")
+    fn preview(id: str) -> http.Response
+
+    /// The queue as HTML, which the page asks for again and again.
+    @http.get(path: "/queue")
+    fn queue_part() -> http.Response
+
+    @http.get(path: "/api/tracks")
+    @http.query_params(q)
+    fn tracks(q: str) -> Vec<Track> fails { Upstream }
+
+    @http.get(path: "/api/albums")
+    @http.query_params(q)
+    fn albums(q: str) -> Vec<Album> fails { Upstream }
+
+    @http.get(path: "/api/albums/{id}")
+    fn album_tracks(id: str) -> Vec<Track> fails { Upstream }
+
+    @http.get(path: "/api/queue")
+    fn jobs() -> Vec<Job>
+
+    @http.post(path: "/api/queue", status: 202)
+    @http.body(tracks)
+    fn enqueue(tracks: Vec<Track>) -> Queued
+
+    // PUT, because a browser never sends one for another site without asking us first.
+    @http.put(path: "/api/queue/tracks/{id}", status: 202)
+    @http.query_params(album)
+    fn enqueue_track(id: str, album: Option<str>) -> Queued fails { Upstream, std.NotFound }
+
+    @http.put(path: "/api/queue/albums/{id}", status: 202)
+    fn enqueue_album(id: str) -> Queued fails { Upstream }
+
+    /// `csv` is the text of a playlist from Exportify.
+    @http.put(path: "/api/import", status: 202, max_body: 8388608)
+    @http.body(csv)
+    fn import(csv: str) -> Imported
+
+    /// Queues everything that was found.
+    @http.put(path: "/api/hunts/{id}/queue", status: 202)
+    fn enqueue_hunt(id: u64) -> Queued fails { std.NotFound }
+
+    @http.put(path: "/api/hunts/{id}/again")
+    fn hunt_again(id: u64) fails { std.NotFound }
+
+    @http.delete(path: "/api/queue/{id}")
+    fn forget(id: u64) fails { std.NotFound }
+}
+
+priv fn html(status: u16, text: str) -> http.Response {
+    http.Response.text(status, text.clone()).with_content_type("text/html; charset=utf-8")
+}
+
+priv fn artist_head(artist: Option<Artist>, id: str, similar: bool) -> str {
+    let out = match artist { .Some(a) => hero_html(a), .None => "" }
+    out.push(tabs_html([("Music", "/artists/$id"), ("Similar artists", "/artists/$id?tab=similar")], if similar { 1 } else { 0 }))
+    out
+}
+
+priv fn artist_html(music: str, id: str, w: Works) -> str needs { std.sys.Fs } {
+    let out = artist_head(w.artist, id, false)
+    if !w.problem.is_empty() { out.push(message_html(w.problem)) }
+    if w.top.len() > 0 { out.push("<h2>Top tracks</h2>${views(mark_tracks(music, "", w.top))}") }
+    out.push(cards_html("Albums", mark_albums(music, w.albums)))
+    out.push(cards_html("Singles and EPs", mark_albums(music, w.singles)))
+    out
+}
+
+priv fn similar_html(s: Similar) -> str {
+    let out = if s.problem.is_empty() { "" } else { message_html("One source did not answer, so some artists may be missing. ${s.problem}") }
+    out.push(if s.artists.len() == 0 { message_html("No similar artists found.") } else { "<div class=\"albums\">${views(s.artists)}</div>" })
+    out
+}
+
+/// The results for `search` and the status of the page.
+priv fn results(sources: Sources, music: str, search: Search) -> (u16, str) needs { http.Call, std.sys.Fs } {
+    if search.q.is_empty() { return (200, message_html("Search for something to yoink.")) }
+    try {
+        let (count, list, problem): (u64, str, str) = match search.kind {
+            .Tracks => {
+                let found = find_tracks(sources, search.q)?
+                (found.items.len(), views(mark_tracks(music, "", found.items)), found.problem)
+            }
+            .Albums => {
+                let found = find_albums(sources, search.q)?
+                (found.items.len(), "<div class=\"albums\">${views(mark_albums(music, found.items))}</div>", found.problem)
+            }
+            .Artists => {
+                let found = find_artists(sources, search.q)?
+                (found.items.len(), "<div class=\"albums\">${views(found.items)}</div>", found.problem)
+            }
+        }
+        let note = if problem.is_empty() { "" } else { message_html("One source did not answer. $problem") }
+        let shown = if count == 0 { message_html("Nothing found for “${search.q}”.") } else { list }
+        (200, "$note$shown")
+    } catch { Failure { reason } => (502, message_html("The search failed: $reason")) }
+}
+
+/// Which of the found songs to show: for suggestions only those that are new to the library.
+priv fn found_tracks(music: str, h: Hunt) -> Vec<Track> needs { std.sys.Fs } {
+    let out: Vec<Track> = []
+    for f in h.finds {
+        if f.track is .Some(t) {
+            let one = t.clone()
+            one.owned = owns(music, "", one)
+            if one.owned && !h.user.is_empty() { continue }
+            one.reason = f.wanted.reason.clone()
+            if !f.wanted.album.is_empty() && !same_album(one.album, f.wanted.album) { one.reason = "Your playlist has it from ${f.wanted.album}" }
+            out.push(one)
+        }
+    }
+    out
+}
+
+/// Similar artists that are remembered, so that going back to them is quick.
+priv const KEEP_SIMILAR: u64 = 200
+
+pub layer Api.Live(sources: Sources, music: str, outside: Outside): Api
+    needs { http.Client, http.Call, Queue, Hunts, Log, Logins, std.sys.Fs, std.tasks.Tasks }
+{
+    let similar: std.sync.Mutex<Map<str, Vec<Artist>>> = std.sync.Mutex.new(Map.new())
+
+    fn page(q: Option<str>, kind: Option<str>) -> http.Response {
+        let wanted = kind.clone() ?? ""
+        let words = q.clone() ?? ""
+        let chosen: Kind = match wanted { "tracks" => .Tracks, "artists" => .Artists, _ => .Albums }
+        let search = Search { q: words.trim().clone(), kind: chosen }
+        let (status, main) = results(sources, music, search)
+        html(status, if search.q.is_empty() { home_html(search, main, Queue.list()) } else { page_html(search, main, Queue.list()) })
+    }
+
+    fn album_page(id: str) -> http.Response {
+        let (status, main): (u16, str) = try {
+            let (album, tracks) = open_album(sources, id)?
+            let (head, artist): (str, str) = match album {
+                .Some(a) => (hero_html(mark_albums(music, [a.clone()])[0]), a.artist.clone())
+                .None => ("", "")
+            }
+            (200, "$head<div class=\"sheet\">${views(mark_tracks(music, artist, tracks))}</div>")
+        } catch { Failure { reason } => (502, message_html("The album could not be opened: $reason")) }
+        html(status, page_html(Search { kind: .Albums }, main, Queue.list()))
+    }
+
+    fn artist_page(id: str, tab: Option<str>) -> http.Response {
+        let (status, main): (u16, str) = if id == "0" {
+            (404, message_html("There is no page for this artist."))
+        } else if (tab.clone() ?? "") == "similar" {
+            try {
+                let artist = who_is(sources, id)?
+                let head = artist_head(artist, id, true)
+                let name = match artist { .Some(a) => a.name.clone(), .None => "" }
+                let known = similar.with { all => all.get(id) ?? [] }
+                let found = if known.len() > 0 { Similar { artists: known } } else {
+                    // The source you are looking at goes first.
+                    let order = one_by_one(sources)
+                    if qobuz_id(id) is .Some(_) { order.reverse() }
+                    on_sources(similar_names(name, outside)?, order)
+                }
+                if found.problem.is_empty() {
+                    similar.with { mut all =>
+                        if all.len() >= KEEP_SIMILAR { all.clear() }
+                        all.insert(id.clone(), found.artists.clone())
+                    }
+                }
+                (200, "$head${similar_html(found)}")
+            } catch { Failure { reason } => (502, message_html("Similar artists could not be loaded: $reason. Try again in a moment.")) }
+        } else {
+            try { (200, artist_html(music, id, open_artist(sources, id)?)) } catch {
+                Failure { reason } => (502, message_html("The artist could not be opened: $reason"))
+            }
+        }
+        html(status, page_html(Search { kind: .Artists }, main, Queue.list()))
+    }
+
+    fn discover_page(user: Option<str>) -> http.Response {
+        let name = user.clone() ?? ""
+        let trimmed = name.trim().clone()
+        if trimmed.is_empty() { return html(200, page_html(Search {}, discover_html(), Queue.list())) }
+        http.Response.empty(303).with_header("Location", "/hunts/${Hunts.discover(trimmed)}")
+    }
+
+    fn import_page() -> http.Response { html(200, page_html(Search {}, IMPORT.clone(), Queue.list())) }
+
+    fn hunt_page(id: u64) -> http.Response {
+        match Hunts.get(id) {
+            .Some(h) => html(200, page_html(Search {}, polled("/hunts/$id/part", hunt_html(h, found_tracks(music, h))), Queue.list()))
+            .None => html(404, page_html(Search {}, message_html("This list is gone. Bloinker forgets them when it restarts."), Queue.list()))
+        }
+    }
+
+    fn hunt_part(id: u64) -> http.Response {
+        match Hunts.get(id) {
+            .Some(h) => html(200, hunt_html(h, found_tracks(music, h)))
+            .None => http.Response.empty(404)
+        }
+    }
+
+    fn log_page() -> http.Response {
+        html(200, page_html(Search {}, "<h1>Log</h1>${polled("/log/part", log_html(Log.lines()))}", Queue.list()))
+    }
+
+    fn log_part() -> http.Response { html(200, log_html(Log.lines())) }
+
+    fn preview(id: str) -> http.Response {
+        let url = try {
+            match qobuz_id(id) {
+                .Some(own) => {
+                    let (link, _) = qobuz_link(sources, own, QOBUZ_PREVIEW)?
+                    link
+                }
+                .None => {
+                    let number = netease_id(id)?
+                    playable_url(with_sources(sources.netease) { source => try netease(source).files(number, PREVIEW) }?)?
+                }
+            }
+        } catch {
+            Failure { reason } => return http.Response.text(502, reason)
+        }
+        // The link works for a while, so moving within the song does not ask again.
+        http.Response.empty(302).with_header("Location", url).with_header("Cache-Control", "private, max-age=300").with_header("Referrer-Policy", "no-referrer")
+    }
+
+    fn queue_part() -> http.Response { html(200, queue_html(Queue.list())) }
+
+    fn tracks(q: str) -> Vec<Track> fails { Upstream } {
+        let found = find_tracks(sources, q) catch { Failure { reason } => fail Upstream { reason } }
+        found.items
+    }
+
+    fn albums(q: str) -> Vec<Album> fails { Upstream } {
+        let found = find_albums(sources, q) catch { Failure { reason } => fail Upstream { reason } }
+        found.items
+    }
+
+    fn album_tracks(id: str) -> Vec<Track> fails { Upstream } {
+        let (_, tracks) = open_album(sources, id) catch { Failure { reason } => fail Upstream { reason } }
+        tracks
+    }
+
+    fn jobs() -> Vec<Job> { Queue.list() }
+    fn enqueue(tracks: Vec<Track>) -> Queued { Queued { added: Queue.add(tracks) } }
+
+    fn enqueue_track(id: str, album: Option<str>) -> Queued fails { Upstream, std.NotFound } {
+        let found = find_track(sources, id, album ?? "") catch { Failure { reason } => fail Upstream { reason } }
+        let .Some(track) = found else { fail std.NotFound {} }
+        Queued { added: Queue.add([track]) }
+    }
+
+    fn enqueue_album(id: str) -> Queued fails { Upstream } {
+        let (_, tracks) = open_album(sources, id) catch { Failure { reason } => fail Upstream { reason } }
+        Queued { added: Queue.add(tracks) }
+    }
+
+    fn import(csv: str) -> Imported {
+        try { Imported { hunt: Hunts.import(read_playlist(csv)?) } } catch { Failure { reason } => Imported { problem: reason } }
+    }
+
+    fn enqueue_hunt(id: u64) -> Queued fails { std.NotFound } {
+        let .Some(h) = Hunts.get(id) else { fail std.NotFound {} }
+        let all = found_tracks(music, h)
+        let wanted: Vec<Track> = [t.clone() for t in all if !t.owned]
+        Queued { added: Queue.add(wanted) }
+    }
+
+    fn hunt_again(id: u64) fails { std.NotFound } { if !Hunts.again(id) { fail std.NotFound {} } }
+
+    fn forget(id: u64) fails { std.NotFound } { if !Queue.remove(id) { fail std.NotFound {} } }
+}

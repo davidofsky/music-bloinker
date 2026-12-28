@@ -1,0 +1,28 @@
+/// What happened lately, for the terminal and the Log page.
+namespace bloinker
+
+priv const KEEP_LINES: u64 = 200
+
+pub shareable service Log {
+    fn add(line: str)
+    /// Newest first.
+    fn lines() -> Vec<str>
+}
+
+pub layer Log.Memory: Log {
+    let kept: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+
+    fn add(line: str) {
+        kept.with { mut all =>
+            if all.len() >= KEEP_LINES { let _ = all.remove(0) catch { std.NotFound {} => return } }
+            all.push(line.clone())
+        }
+    }
+
+    fn lines() -> Vec<str> { kept.with { all => [all[all.len() - 1 - i].clone() for i in 0..all.len()] } }
+}
+
+pub fn log(line: str) needs { Log, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+    Log.add(line)
+}

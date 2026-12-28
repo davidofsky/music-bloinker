@@ -1,0 +1,96 @@
+/// `@derive(bloinker.Csv)`: reads a struct from one row of a CSV file.
+///
+/// Every field names its column by position, `@bloinker.Csv(column: 3)`, and its type decides how the
+/// cell is read. A field without a column does not compile.
+namespace bloinker
+
+@derive(Copy)
+pub struct CsvAttrs { pub column: i64 = -1 }
+
+/// How one cell becomes a value.
+pub trait Cell { fn cell(text: str) -> Self }
+impl Cell for str { fn cell(text: str) -> str { text.clone() } }
+/// Zero when the cell is no number.
+impl Cell for u64 { fn cell(text: str) -> u64 { std.num.parse_u64(text) ?? 0 } }
+/// Names separated by commas. A comma inside a name is written as `\,`.
+impl Cell for Vec<str> {
+    fn cell(text: str) -> Vec<str> {
+        let out: Vec<str> = []
+        for part in text.replace("\\,", "\u{1}").split(",") {
+            let name = part.replace("\u{1}", ",").trim()
+            if !name.is_empty() { out.push(name) }
+        }
+        out
+    }
+}
+
+@deriver(bloinker.derive_csv, attrs: bloinker.CsvAttrs, uses: [bloinker.csv_cell])
+pub trait Csv { fn from_row(row: Vec<str>) -> Self }
+
+/// Called by derived code. A row that is too short has empty cells.
+pub fn csv_cell<T: Cell>(row: Vec<str>, column: u64) -> T {
+    if column < row.len() { Cell.cell<T>(row[column]) } else { Cell.cell<T>("") }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_csv(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "bloinker.Csv needs a struct" }
+    }
+    let cell = std.meta.declared_use(s, "bloinker.csv_cell")?
+    let b = std.meta.builder(s)
+    let row = std.meta.param(mut b, 0)
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        let column = std.meta.attr_int(f.attrs, "column", -1)?
+        if column < 0 {
+            fail std.meta.Refused { field: f.name.clone(), reason: "add @bloinker.Csv(column: ..)" }
+        }
+        let at = std.meta.uint_lit(mut b, column.to_u64())
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $cell($row, $at) } })
+    }
+    let body = std.meta.quote_record(mut b, s.target, inits)
+    std.meta.emit_one(b, "from_row", .Default, body)
+}
+
+/// Splits CSV text into rows of cells. Quoted cells can hold commas, line breaks and doubled quotes.
+pub fn parse_csv(text: str) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let cell = std.bytes.Bytes.new()
+    let quoted = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if quoted {
+            if c != '"' {
+                cell.push_byte(c)
+            } else if i < text.len() && text.byte(i) == '"' {
+                cell.push_byte(c)
+                i += 1
+            } else {
+                quoted = false
+            }
+            continue
+        }
+        match c {
+            '"' => quoted = true
+            ',' | '\n' => {
+                row.push(cell.to_str() ?? "")
+                cell = std.bytes.Bytes.new()
+                if c == '\n' {
+                    rows.push(std.mem.take(mut row))
+                }
+            }
+            '\r' => {}
+            _ => cell.push_byte(c)
+        }
+    }
+    let last = cell.to_str() ?? ""
+    if !last.is_empty() || row.len() > 0 {
+        row.push(last)
+        rows.push(row)
+    }
+    rows
+}

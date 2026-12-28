@@ -1,0 +1,235 @@
+/// How the page looks and moves. The rules: black, white and one red; one typewriter face;
+/// torn red marker for what matters; texture only in pictures and under the mouse.
+namespace bloinker
+
+/// An image filter that turns whatever it is used on into squares of `size` pixels: it keeps one
+/// point of every square and spreads that out. CSS uses it as `filter:url(#px5)`.
+priv fn pixel_filter(size: u64) -> str {
+    let middle = size / 2
+    let out = "<filter id=\"px$size\" x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" color-interpolation-filters=\"sRGB\">"
+    out.push("<feFlood x=\"$middle\" y=\"$middle\" width=\"1\" height=\"1\"/><feComposite width=\"$size\" height=\"$size\"/><feTile result=\"points\"/>")
+    out.push("<feComposite in=\"SourceGraphic\" in2=\"points\" operator=\"in\"/><feMorphology operator=\"dilate\" radius=\"$middle\"/></filter>")
+    out
+}
+
+/// Tears the edges of a shape. Every `seed` tears differently, so switching between them moves.
+priv fn torn_filter(seed: u64) -> str {
+    "<filter id=\"torn$seed\" x=\"-10%\" y=\"-30%\" width=\"120%\" height=\"160%\"><feTurbulence type=\"fractalNoise\" baseFrequency=\".09 .22\" numOctaves=\"3\" seed=\"$seed\"/><feDisplacementMap in=\"SourceGraphic\" scale=\"7\" xChannelSelector=\"R\" yChannelSelector=\"G\"/></filter>"
+}
+
+pub fn filters() -> str {
+    let out = "<svg width=\"0\" height=\"0\" style=\"position:absolute\" aria-hidden=\"true\">"
+    for size in [2u64, 3, 5, 9, 17] { out.push(pixel_filter(size)) }
+    for seed in [1u64, 2, 3] { out.push(torn_filter(seed)) }
+    out.push("</svg>")
+    out
+}
+
+pub const STYLE: str = r##"
+:root{color-scheme:dark;--ground:#090909;--box:#171513;--ink:#f7f4f1;--soft:#9b958f;--rule:#ffffff26;--red:#e82a44;
+--dots:repeating-conic-gradient(#000 0 25%,#0000 0 50%) 0 0/4px 4px;--hatch:repeating-linear-gradient(135deg,#ffffff24 0 1px,#0000 1px 4px);
+--mono:"JetBrains Mono","Cascadia Mono",ui-monospace,Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;grid-template-columns:19rem minmax(0,1fr);background:radial-gradient(40rem circle at 0 0,#e82a4418,#0000) no-repeat var(--ground);color:var(--ink);font:15px/1.5 var(--mono)}
+a{color:inherit}button,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+aside{padding:2.5rem 1.5rem 2rem 2.5rem;position:sticky;top:0;height:100vh;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--rule) transparent}
+main{padding:2.6rem 2.5rem 5rem 1.5rem;min-width:0;isolation:isolate}
+h1,h2,summary{font-size:1.1rem;font-weight:500;text-transform:uppercase;letter-spacing:.02em}
+h1{margin:0 0 1rem}h2{margin:3rem 0 1rem}
+.lead{max-width:62ch;margin:0 0 1.5rem;color:var(--soft)}.lead a{color:var(--red)}
+.message{max-width:46ch;margin:0}.message+button{margin-top:1.25rem}.hint{margin:0;color:var(--soft)}
+span:empty:not(.cover),a:empty{display:none}
+/* An artist without a page has the id 0. */
+a[href$="/0"]{pointer-events:none;text-decoration:none}
+
+/* The marker: black words on torn red. The red is a layer behind the words, so those stay sharp. */
+.mark b,button{position:relative;isolation:isolate}
+.mark b::after,button::after{content:"";position:absolute;inset:0;z-index:-1;background:var(--red);filter:url(#torn1)}
+.mark{display:block;text-decoration:none;margin-bottom:2rem}
+.mark b{display:inline-block;padding:.1rem .6rem;margin-left:-.1rem;color:#090909;font-size:2rem;font-weight:800;line-height:1.25;letter-spacing:-.03em;text-transform:uppercase}
+.mark i{display:block;margin-top:.7rem;font-style:normal;font-size:.85rem;color:var(--soft)}
+button{border:0;background:none;padding:.35rem .8rem;cursor:pointer;white-space:nowrap}
+button::after{background:var(--box);filter:none}
+button:hover,button:focus-visible,.yoinked,.search button,.ask button,.hero button,.play[aria-pressed=true]{color:#090909;font-weight:700}
+:is(button:hover,button:focus-visible,.yoinked,.search button,.ask button,.hero button,.play[aria-pressed=true])::after{background:var(--red);filter:url(#torn1)}
+button:disabled{cursor:default}button:disabled:not(.yoinked){opacity:.5}
+
+.door{grid-column:1/-1;margin:auto;padding:2rem;text-align:center}.door .ask{justify-content:center}.door p{color:var(--red)}
+
+/* Tabs and links in the side bar: a thin line, torn and red for the active one. */
+.search{display:grid;gap:1.1rem}
+.search>input,.ask input{width:100%;padding:.7rem .85rem;border:0;border-radius:0;background:var(--box);color:var(--ink)}
+::file-selector-button{font:inherit;color:var(--red);background:none;border:0;padding:0;margin-right:1rem;cursor:pointer}
+input::placeholder{color:var(--soft);opacity:1}
+.search fieldset{border:0;margin:0;padding:0;display:flex;gap:1.1rem}
+.search label{position:relative;cursor:pointer}.search label input{position:absolute;opacity:0;inset:0}
+.search label span,nav a{position:relative;display:block;padding-bottom:.4rem;color:var(--soft);text-transform:uppercase;font-size:.9rem;letter-spacing:.03em;text-decoration:none}
+.search label span::after,nav a::after{content:"";position:absolute;inset:auto 0 -5px;height:11px;background:linear-gradient(var(--rule),var(--rule)) 0 50%/100% 1px no-repeat}
+.search label:hover span,nav a:hover,nav [aria-current],.search :checked+span{color:var(--ink)}
+.search :checked+span::after,nav a:hover::after,nav [aria-current]::after{background:linear-gradient(var(--red),var(--red)) 0 50%/100% 3px no-repeat;filter:url(#torn2)}
+.search label :focus-visible+span{outline:2px solid var(--ink);outline-offset:3px}
+.search button{justify-self:start;padding:.4rem 1.1rem}
+nav{display:flex;gap:1.1rem;margin-top:2.5rem}nav[hidden]{display:none}.tabs{margin:0 0 2rem}.tabs+h2{margin-top:0}
+#status{margin:1.5rem 0 0;color:var(--red)}#status:empty{display:none}
+summary{cursor:pointer;width:fit-content;margin-top:2.5rem}summary::marker{color:var(--red)}#left{color:var(--red);text-transform:none;margin-left:.35rem}#queue{margin-top:1rem}
+.ask{display:flex;flex-wrap:wrap;gap:1rem;max-width:38rem}.ask input{flex:1 1 14rem;width:auto}
+.tools{display:flex;flex-wrap:wrap;gap:1rem;align-items:center}.tools p{margin:0 .5rem 0 0;color:var(--soft)}
+.chips,.lines{list-style:none;margin:0;padding:0}.chips{display:flex;flex-wrap:wrap;gap:.6rem}
+.chip{background:var(--box);padding:.45rem .8rem}.chip .because{color:var(--soft);font-size:.85rem;margin-left:.6rem}
+.lines li{padding:.45rem 0;border-bottom:1px solid var(--rule);overflow-wrap:anywhere}.line{font-size:.88rem;color:var(--soft)}.lost .artist{margin-left:.6rem}
+
+/* The link around a cover is not a box of its own, so the cover keeps its place. */
+.open{display:contents}.hero :is(.title,.open){pointer-events:none}
+/* Covers are grey and made of squares, except where the mouse shines on them, or when their song plays. */
+.cover{display:block;object-fit:cover;aspect-ratio:1;background:var(--hatch)}
+.card .cover{filter:url(#px3) grayscale(1) contrast(1.1)}.track .cover,.job .cover{filter:url(#px2) grayscale(1) contrast(1.1)}
+.track:has(.play[aria-pressed=true]) .cover,.hero .cover{filter:none}
+/* The flashlight: the script lays the real cover over the grey one, and this shows a circle of it with an edge of dots. */
+@property --lens{syntax:"<length>";inherits:false;initial-value:0px}
+.lens{position:absolute;object-fit:cover;pointer-events:none;--lens:var(--r);transition:--lens .2s ease-out;
+mask:radial-gradient(circle at var(--cx) var(--cy),#000 var(--lens),#0000 calc(var(--lens) + 1px)),radial-gradient(circle at var(--cx) var(--cy),#000 calc(var(--lens)*1.35),#0000 calc(var(--lens)*1.35 + 1px)) intersect,var(--dots)}
+.lens.out{--lens:0px}
+
+.title{font-weight:500;overflow-wrap:anywhere;text-decoration:none}a.title:hover,a.artist:hover,.track a.album:hover{color:var(--red)}
+.artist,.album,.released,.copyright,.duration,.number,.note,.flag,.reason{color:var(--soft);text-decoration:none}
+.released,.copyright,.duration,.number,.flag,.reason{font-size:.88rem}
+/* Ids of Qobuz say so. */
+:not(.sheet)>.track:has([data-play^="/preview/qobuz-"]) .title::after,.card .title[href*="/qobuz-"]::after{content:"Qobuz";margin-left:.6rem;color:var(--red);font-size:.8rem;font-weight:400}
+.barcode{fill:currentColor;display:none}
+
+/* A red light under the mouse, printed in dots. The script sets where it is, in --x and --y. */
+.track,.card,.chip{position:relative;isolation:isolate}
+:is(.track,.albums .card,.chip)::before{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;opacity:0;transition:opacity .3s;background:radial-gradient(26rem circle at var(--x,50%) var(--y,50%),#e82a4499,#0000 75%);mask:var(--dots)}
+.albums .card::before{inset:-.75rem}
+@media(hover:hover){:is(.track,.albums .card,.chip):hover::before{opacity:1}}
+
+.track{display:grid;grid-template:"cover title album flag time play act" auto "cover artist album flag time play act" auto/52px minmax(0,1.3fr) minmax(0,1fr) .7rem 3rem auto 5.3rem;column-gap:1rem;align-items:center;padding:.5rem .75rem .5rem 0;border-bottom:1px solid var(--rule)}
+.track .cover{grid-area:cover;width:52px}.track .title{grid-area:title;align-self:end}.track .artist{grid-area:artist;align-self:start}
+.track .album{grid-area:album;overflow-wrap:anywhere}.track .flag{grid-area:flag;justify-self:end}.track .duration{grid-area:time;text-align:right}.track button{grid-area:act;justify-self:end}.track .play{grid-area:play}
+.track .owned{grid-area:act;justify-self:end}.track:has(.owned) [data-do]{display:none}
+.track .reason{grid-column:3;grid-row:2;align-self:start;overflow-wrap:anywhere}.track:has(.reason:not(:empty)) .album{grid-row:1;align-self:end}.track .number{display:none}
+.track:has(.play[aria-pressed=true]) .title{color:var(--red)}
+/* "Explicit" is an E here, so that the columns stay in line. */
+.track .flag:not(.owned){font-size:0}.track .flag:not(.owned)::after{content:"E";font-size:.88rem}
+.owned{white-space:nowrap}
+.sheet .track .cover,.sheet .track .album{display:none}.sheet .track .number{display:block;grid-area:cover;padding-left:.75rem}.sheet .track :is(.title,.artist){grid-column:2/4}
+.play{width:2.2rem;height:2.2rem;padding:0;display:grid;place-items:center}
+.play::before{content:"";border-left:.65rem solid;border-block:.4rem solid transparent;margin-left:.15rem}
+.play[aria-pressed=true]::before{border:0;margin:0;width:.62rem;height:.72rem;border-inline:.2rem solid}
+
+.albums{display:grid;grid-template-columns:repeat(auto-fill,minmax(12rem,1fr));gap:2.5rem 2rem}
+.card{display:flex;flex-direction:column;align-items:flex-start}
+.card .cover{order:-1;margin-bottom:.8rem;width:100%}.card .copyright{display:none}.card button{margin-top:auto}.card .released,.card .owned{margin-bottom:.8rem}
+.hero,.sheet{max-width:70rem}.hero{margin-bottom:2.5rem}
+.hero .card{display:grid;grid-template-columns:minmax(9rem,17rem) minmax(0,1fr);grid-template-rows:1fr auto auto auto auto auto auto;column-gap:2rem}
+.hero .card>*{grid-column:2;justify-self:start;margin-bottom:0}.hero .card .cover{grid-column:1;grid-row:1/-1}
+.hero .title{font-size:clamp(1.5rem,2.8vw,2.3rem);font-weight:700;letter-spacing:-.03em;line-height:1.15;margin-bottom:.5rem;color:var(--ink)}
+.hero .artist{color:var(--red)}.hero .card .copyright{display:block;margin-top:.5rem}
+.hero .barcode{display:block;width:11rem;height:2.2rem;align-self:start}
+.hero .card button{margin-top:1.25rem;padding:.4rem 1.1rem}
+
+.job{display:grid;grid-template-columns:40px minmax(0,1fr) auto;column-gap:.75rem;padding:.6rem 0;border-bottom:1px solid var(--rule);font-size:.88rem;align-items:start}
+.job>*{grid-column:2}.job .cover{grid-column:1;grid-row:1/4;width:40px}.job .title{grid-row:1}.job .artist{grid-row:2}.job .state{grid-row:3}
+.job :is(.album,.number,.duration,.flag,.reason){display:none}
+.job .note{grid-column:1/-1;grid-row:5;font-size:.8rem;overflow-wrap:anywhere;margin-top:.4rem}
+.job button{grid-column:3;grid-row:3;font-size:.8rem;padding:.1rem .5rem;justify-self:end}
+.state{color:var(--soft)}.Failed,.Working{color:var(--red)}.job:has(.Working) button{display:none}
+/* Bars: red that runs over a hatched track. */
+.job:has(.Working)::after,#loading i{content:"";display:block;height:.6rem}
+.job:has(.Working)::after{grid-column:1/-1;margin-top:.5rem}
+.job:has(.Working)::after,#loading i{background:linear-gradient(90deg,#0000,var(--red)) 0 0/45% 100% no-repeat,var(--hatch)}
+#loading,#loading:focus-visible{outline:0}#loading{margin:auto;border:1px solid var(--rule);background:var(--ground);color:var(--ink);padding:1.75rem 2rem}#loading::backdrop{background:#000b}
+#loading i{width:15rem}#loading p{margin:.9rem 0 0;color:var(--soft)}
+
+#album{width:min(54rem,100vw - 2rem);max-height:min(48rem,100dvh - 3rem);margin:auto;padding:0;border:1px solid var(--rule);background:var(--ground);color:var(--ink)}#album>div:focus-visible{outline:0}#album::backdrop{background:#000b}
+#album[open]{display:flex;flex-direction:column}html{scrollbar-gutter:stable}html:has(#album[open]){overflow:hidden}
+#album>div{display:flex;flex-direction:column;min-height:0;padding:1.75rem 1.75rem 0}#album .sheet{overflow-y:auto;overscroll-behavior:contain;padding-bottom:1.25rem;scrollbar-width:thin;scrollbar-color:var(--rule) transparent}
+#album .owned{display:none}#album .hero{margin-bottom:1.5rem;flex:none}#album .hero .card{grid-template-columns:11rem minmax(0,1fr);column-gap:1.5rem}#album .hero .title{font-size:1.5rem;padding-right:5rem}#album .barcode{height:1.6rem;margin-bottom:1rem}
+#shut{position:absolute;top:1.75rem;right:1.75rem;z-index:1}#album>[role=status]{margin:0;padding:.7rem 1.75rem;border-top:1px solid var(--rule);color:var(--red)}#album>[role=status]:empty{display:none}
+
+#player{position:fixed;inset:auto 0 0;z-index:2;display:grid;grid-template-columns:auto minmax(8rem,17rem) auto auto minmax(6rem,1fr) auto auto auto;gap:1rem;align-items:center;background:var(--ground);padding:.7rem 2.5rem;border-top:1px solid var(--rule)}
+#player[hidden]{display:none}#player img{width:44px;height:44px;object-fit:cover;background:var(--hatch)}#player p{margin:0;min-width:0}#player b,#player span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#player b{font-weight:500}#player span,#player time{color:var(--soft);font-size:.88rem}
+/* The same bar as while loading, with a white line where the song is. */
+#player input{appearance:none;width:100%;height:.8rem;margin:0;cursor:pointer;background:linear-gradient(90deg,#5c0f1b,var(--red)) 0 0/calc(var(--at,0)*(100% - 4px)) 100% no-repeat,var(--hatch)}
+#player input::-webkit-slider-thumb{appearance:none;width:4px;height:1.3rem;background:var(--ink)}
+#player input::-moz-range-thumb{width:4px;height:1.3rem;border:0;border-radius:0;background:var(--ink)}
+body:has(#player:not([hidden])){padding-bottom:5rem}body:has(#player:not([hidden])) aside{padding-bottom:7rem}
+.spatter{position:fixed;z-index:8;pointer-events:none;background:var(--red)}
+
+@media(prefers-reduced-motion:no-preference){
+/* The torn edge keeps tearing while the mouse is on it. */
+@keyframes tear{0%{filter:url(#torn1)}33%{filter:url(#torn2)}66%{filter:url(#torn3)}}
+.mark:hover b::after,button:hover::after,.yoinked::after,.play[aria-pressed=true]::after,nav a:hover::after,.search label:hover :checked+span::after{animation:tear .42s step-end infinite}
+/* New covers come into focus, from a few large squares to many small ones. */
+.card .cover{animation:develop .7s step-end}.track .cover{animation:focus .5s step-end}.hero .cover{animation:reveal .8s step-end}[data-poll] .cover,#queue .cover{animation:none}
+@keyframes develop{0%{filter:url(#px17) grayscale(1)}35%{filter:url(#px9) grayscale(1)}65%{filter:url(#px5) grayscale(1)}}
+@keyframes focus{0%{filter:url(#px9) grayscale(1)}45%{filter:url(#px5) grayscale(1)}}
+@keyframes reveal{0%{filter:url(#px17) grayscale(1)}35%{filter:url(#px9) grayscale(1)}65%{filter:url(#px5)}85%{filter:url(#px3)}}
+.lens{animation:open .25s ease-out}@keyframes open{from{--lens:0px}}
+/* A new page comes in from top to bottom. Lists that refresh themselves stay still. */
+main>h1,main>h2,main>.hero,main>.track,main>.sheet>.track,main>.albums>.card,main>form,main>.lead,main>.message{animation:appear .35s ease-out backwards}@keyframes appear{from{opacity:0;transform:translateY(.5rem)}}
+@supports(animation-delay:calc(sibling-index()*1ms)){main>.track,main>.sheet>.track,main>.albums>.card{animation-delay:calc(min(sibling-index(),16)*28ms)}}
+.job:has(.Working)::after,#loading i{animation:run 1.3s steps(24) infinite}@keyframes run{from{background-position:-85% 0,0 0}to{background-position:185% 0,0 0}}
+.play[aria-pressed=true]::before{animation:sound .45s ease-in-out infinite alternate}@keyframes sound{from{transform:scaleY(.45)}to{transform:scaleY(1.15)}}
+#album[open]{animation:appear .25s ease-out}
+#player:not([hidden]){animation:slide .3s ease-out}@keyframes slide{from{transform:translateY(100%)}}}
+
+@media(max-width:60rem){body{display:block}aside{position:static;height:auto;padding:1.5rem 1.25rem 0}main{padding:2rem 1.25rem 4rem}.mark{margin-bottom:1.5rem}aside nav,summary{margin-top:1.75rem}#queue{max-height:22rem;overflow-y:auto}#player{padding-inline:1.25rem}body:has(#player:not([hidden])) aside{padding-bottom:0}}
+@media(max-width:40rem){.track{grid-template:"cover title play act" auto "cover artist play act" auto "cover album play act" auto "cover why play act" auto/48px minmax(0,1fr) auto auto;column-gap:.75rem;padding-right:0}
+.track .cover{align-self:start;width:48px}.track .duration,.track .flag:not(.owned){display:none}.track .reason{grid-area:why}.track:has(.reason:not(:empty)) .album{grid-area:album}.track .album{font-size:.88rem}
+#player{grid-template-columns:auto minmax(0,1fr) auto auto;gap:.6rem}#player time,#player input,#close{grid-row:2}#player input{grid-column:2}#player time:first-of-type{grid-column:1}body:has(#player:not([hidden])){padding-bottom:8rem}
+.sheet .track{grid-template-columns:1.4rem minmax(0,1fr) auto auto}.sheet .track :is(.title,.artist){grid-column:2}.sheet .track .number{padding-left:0}
+.albums{grid-template-columns:1fr 1fr;gap:2rem 1.25rem}
+/* On a phone the songs matter more than the cover, which is on the page below anyway. */
+#album{width:calc(100vw - 1rem);max-height:calc(100dvh - 1rem)}#album>div{padding:1rem 1rem 0}#shut{top:1rem;right:1rem}#album .hero{margin-bottom:.75rem}#album .hero :is(.cover,.barcode,.copyright){display:none}#album .hero .title{font-size:1.25rem}#album .hero button{margin-top:.8rem}
+/* Smaller letters make an iPhone zoom in on the field. */
+input{font-size:16px}.play{width:2.6rem;height:2.6rem}.track button:not(.play){padding-block:.6rem}
+.hero .card{display:flex}.hero .card .cover{margin-bottom:1rem}.hero .barcode{margin-bottom:.75rem}}
+"##
+
+pub const STYLE_SCRIPT: str = r##"
+// Tells the card under the mouse where the light falls. The style sheet does the rest.
+let lens, lit;
+function dim() {
+  const old = lens;
+  if (old) { old.classList.add("out"); setTimeout(() => old.remove(), 250); }
+  lens = lit = undefined;
+}
+document.addEventListener("pointermove", event => {
+  const card = event.pointerType === "mouse" && event.target.closest(".track, .albums .card, .chip");
+  const cover = card && event.target.closest("img.cover");
+  if (lit && lit !== cover) dim();
+  if (!card) return;
+  const box = card.getBoundingClientRect();
+  card.style.setProperty("--x", event.clientX - box.left + "px");
+  card.style.setProperty("--y", event.clientY - box.top + "px");
+  if (!cover) return;
+  const at = cover.getBoundingClientRect();
+  if (!lens) {
+    lit = cover;
+    lens = cover.cloneNode();
+    lens.className = "lens"; lens.loading = "eager"; lens.alt = "";
+    lens.style.cssText = `left:${cover.offsetLeft}px;top:${cover.offsetTop}px;width:${at.width}px;height:${at.height}px;--r:${at.width * .42}px`;
+  }
+  lens.style.setProperty("--cx", event.clientX - at.left + "px");
+  lens.style.setProperty("--cy", event.clientY - at.top + "px");
+  if (!lens.isConnected) card.append(lens);
+}, { passive: true });
+document.documentElement.addEventListener("pointerleave", dim);
+// A yoink spatters: squares fly from the button and fall.
+function spatter(from) {
+  from.classList.add("yoinked");
+  setTimeout(() => from.classList.remove("yoinked"), 900);
+  if (matchMedia("(prefers-reduced-motion:reduce)").matches) return;
+  // An open popup covers the page, so the drops of a song in it have to be in there too.
+  const box = from.getBoundingClientRect(), place = from.closest("#album .sheet") ? from.closest("#album") : document.body;
+  for (let i = 0; i < 22; i++) {
+    const drop = document.createElement("i"), size = 3 * (1 + Math.floor(Math.random() * 3)), x = (Math.random() - .5) * 220, up = 30 + Math.random() * 90;
+    drop.className = "spatter";
+    drop.style.cssText = `width:${size}px;height:${size}px;left:${box.x + box.width / 2}px;top:${box.y + box.height / 2}px`;
+    place.append(drop);
+    drop.animate([{ transform: "none" }, { transform: `translate(${x * .6}px,${-up}px)`, offset: .35, easing: "ease-in" }, { transform: `translate(${x}px,${140 + up}px)`, opacity: 0 }], { duration: 650 + Math.random() * 450, easing: "ease-out" }).onfinish = () => drop.remove();
+  }
+}
+"##

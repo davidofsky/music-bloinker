@@ -1,0 +1,217 @@
+/// `bloinker refresh`: completes the tags and covers of files that are already in the library.
+///
+/// It only adds what is missing. A tag that is there stays as it is, because files from another
+/// program or source often know more than the sources do.
+namespace bloinker
+
+/// What `ffprobe` tells about a file. Keys are in lower case.
+priv struct Probed { tags: Map<str, str>, has_cover: bool }
+
+/// Other programs' names for the tags that are written here.
+priv fn also_called(key: str) -> str {
+    match key {
+        "album_artist" => "albumartist"
+        "disc" => "discnumber"
+        "track" => "tracknumber"
+        "date" => "year"
+        _ => key.clone()
+    }
+}
+
+priv fn tag_in(tags: Map<str, str>, key: str) -> str {
+    let found = tags.get(key) ?? ""
+    if found.is_empty() { tags.get(also_called(key)) ?? "" } else { found }
+}
+
+/// Reads the JSON of `ffprobe`: streams first, because Ogg and FLAC may keep tags there.
+pub fn read_probe(text: str) -> Probed fails { Failure } {
+    let root = std.json.decode<std.json.Value>(text) catch { _ => fail Failure { reason: "ffprobe sent something unreadable" } }
+    let tags: Map<str, str> = Map.new()
+    let has_cover = false
+    let places: Vec<std.json.Value> = []
+    if (try root.get("streams")) is .Ok(.List { items }) {
+        for i in 0..items.len() {
+            let stream = items[i]
+            if (try stream.get("codec_type")) is .Ok(.Str { value: "video" }) { has_cover = true } else { places.push(stream.clone()) }
+        }
+    }
+    if (try root.get("format")) is .Ok(format) { places.push(format.clone()) }
+    for place in places {
+        if (try place.get("tags")) is .Ok(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if values[i] is .Str { value } { tags.insert(keys[i].lower(), value.clone()) }
+            }
+        }
+    }
+    Probed { tags, has_cover }
+}
+
+/// The tags of `wanted` that the file does not have.
+pub fn missing_tags(has: Probed, wanted: Vec<Tag>) -> Vec<Tag> {
+    [t.clone() for t in wanted if tag_in(has.tags, t.key).is_empty()]
+}
+
+priv fn probe(path: str) -> Probed needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-print_format", "json", "-show_entries", "format_tags:stream=codec_type:stream_tags", path.clone()]
+    cmd.timeout_ns = FFMPEG_TIMEOUT_NS
+    let done = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => fail Failure { reason: "ffprobe cannot read it" }
+        std.sys.IoError { .. } => fail Failure { reason: "ffprobe could not be started; is ffmpeg installed?" }
+    }
+    read_probe(done.stdout)?
+}
+
+/// The arguments that copy `from` to `to` with extra tags and, unless empty, a cover.
+pub fn refresh_args(from: str, to: str, cover: str, tags: Vec<Tag>) -> Vec<str> {
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-i", from.clone()]
+    if cover.is_empty() {
+        for a in ["-map", "0"] { args.push(a.clone()) }
+    } else {
+        for a in ["-i", cover.clone(), "-map", "0", "-map", "1:0", "-disposition:v:0", "attached_pic"] { args.push(a.clone()) }
+    }
+    for a in ["-c", "copy"] { args.push(a.clone()) }
+    if to.ends_with(".mp4") || to.ends_with(".m4a") { for a in ["-movflags", "use_metadata_tags"] { args.push(a.clone()) } }
+    for t in tags {
+        args.push("-metadata")
+        args.push("${t.key}=${t.value}")
+    }
+    args.push(to.clone())
+    args
+}
+
+priv fn rewrite(dir: str, name: str, cover_url: str, tags: Vec<Tag>) needs { http.Call, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    let work = std.path.join(dir, ".bloinker-refresh")
+    std.sys.Fs.make_dir_all(work)?
+    defer std.sys.Fs.remove_tree(work) ?? ()
+    let cover = ""
+    if !cover_url.is_empty() && (try fetch(cover_url)) is .Ok(image) {
+        cover = std.path.join(work, "cover.jpg")
+        std.sys.Fs.write(cover, image)?
+    }
+    if cover.is_empty() && tags.len() == 0 { fail Failure { reason: "the cover could not be fetched" } }
+    let fresh = std.path.join(work, name)
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = refresh_args(path, fresh, cover, tags)
+    cmd.timeout_ns = FFMPEG_TIMEOUT_NS
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail Failure { reason: "ffmpeg failed: ${output.stderr.trim()}" }
+        std.sys.IoError { .. } => fail Failure { reason: "ffmpeg could not be started; is it installed?" }
+    }
+    // The old file is only replaced by a complete new one.
+    std.sys.Fs.rename(fresh, path)?
+}
+
+/// The album for these tags from the first source that has it, when title and artist agree.
+priv fn known_album(settings: Settings, artist: str, title: str, genres_from: str) -> (AlbumInfo, Vec<Track>)
+    needs { Log, http.Call, std.sys.Stdio, std.tasks.Tasks } fails { Failure }
+{
+    let plain = Album { id: "", title: title.clone(), artist: artist.clone() }
+    let tracks: Vec<Track> = []
+    let problem = ""
+    for source in one_by_one(sources_of(settings)) {
+        match (try album_named(source, artist, title)) {
+            .Ok(.Some((album, songs))) => {
+                plain = album.clone()
+                tracks = songs.clone()
+                break
+            }
+            .Ok(.None) => {}
+            .Err(e) => problem = e.reason.clone()
+        }
+    }
+    if plain.id.is_empty() && !problem.is_empty() { fail Failure { reason: problem } }
+    // Genres are looked up by name alone, so an album nobody confirmed could get those of another.
+    let genres: Vec<str> = if plain.id.is_empty() { [] } else { genres_of(plain, genres_from) }
+    (AlbumInfo { album: plain, genres }, tracks)
+}
+
+priv fn album_named(source: Sources, artist: str, title: str) -> Option<(Album, Vec<Track>)> needs { http.Call } fails { Failure } {
+    for found in find_albums(source, "$artist $title")?.items {
+        if !same_album(found.title, title) || norm_artist(found.artist) != norm_artist(artist) { continue }
+        let (album, songs) = open_album(source, found.id)?
+        return .Some((album ?? found.clone(), songs))
+    }
+    .None
+}
+
+priv fn or_else(text: str, other: str) -> str { if text.is_empty() { other.clone() } else { text.clone() } }
+
+priv const NEEDED: str = "title artist album album_artist date genre track disc"
+
+priv fn is_complete(p: Probed) -> bool {
+    for key in NEEDED.split(" ") { if tag_in(p.tags, key).is_empty() { return false } }
+    p.has_cover
+}
+
+@derive(Copy)
+pub struct Refreshed { pub complete: u64 = 0, pub changed: u64 = 0, pub failed: u64 = 0, pub unknown: u64 = 0 }
+
+/// Goes through `artist/album` folders. Without `write` it only tells what it would do.
+pub fn refresh_library(settings: Settings, from: Outside, write: bool) -> Refreshed
+    needs { Log, http.Call, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let sum = Refreshed {}
+    for artist_dir in std.sys.Fs.list(settings.music_directory)? {
+        if artist_dir.name.starts_with(".") || !(artist_dir.kind is .Dir) { continue }
+        let artist_path = std.path.join(settings.music_directory, artist_dir.name)
+        for album_dir in std.sys.Fs.list(artist_path)? {
+            if album_dir.name.starts_with(".") || !(album_dir.kind is .Dir) { continue }
+            let dir = std.path.join(artist_path, album_dir.name)
+            let looked_up: Option<(AlbumInfo, Vec<Track>)> = .None
+            for name in audio_in(dir) {
+                let place = "${artist_dir.name}/${album_dir.name}/$name"
+                try {
+                    let has = probe(std.path.join(dir, name))?
+                    if is_complete(has) {
+                        sum.complete += 1
+                        continue
+                    }
+                    if looked_up is .None {
+                        let album_artist = tag_in(has.tags, "album_artist")
+                        let artist = if album_artist.is_empty() { tag_in(has.tags, "artist") } else { album_artist }
+                        let title = tag_in(has.tags, "album")
+                        looked_up = .Some(known_album(
+                            settings
+                            or_else(artist, artist_dir.name)
+                            or_else(title, album_dir.name)
+                            from.musicbrainz
+                        )?)
+                    }
+                    let .Some((info, tracks)) = looked_up else { continue }
+                    let title = norm_title(tag_in(has.tags, "title"))
+                    let song: Option<Track> = for t in tracks { if norm_title(t.title) == title { break .Some(t.clone()) } } else { .None }
+                    let wanted: Vec<Tag> = match song {
+                        .Some(t) => audio_tags(t, info)
+                        // The album's genres still help when no source has the song.
+                        .None => if info.genres.len() > 0 { [Tag { key: "genre", value: std.text.join(info.genres, ", ") }] } else { [] }
+                    }
+                    let tags = missing_tags(has, wanted)
+                    let cover = if has.has_cover { "" } else { info.album.cover.clone() }
+                    if tags.len() == 0 && cover.is_empty() {
+                        sum.unknown += 1
+                        log("$place: nothing found for it")
+                        continue
+                    }
+                    let names: Vec<str> = [t.key.clone() for t in tags]
+                    if !cover.is_empty() { names.push("cover") }
+                    let list = std.text.join(names, ", ")
+                    if write { rewrite(dir, name, cover, tags)? }
+                    sum.changed += 1
+                    log(if write { "$place: added $list" } else { "$place: would add $list" })
+                } catch {
+                    Failure { reason } => {
+                        sum.failed += 1
+                        log("$place: $reason")
+                    }
+                    std.sys.IoError { path, .. } => {
+                        sum.failed += 1
+                        log("$place: could not read or write $path")
+                    }
+                }
+            }
+        }
+    }
+    sum
+}

@@ -1,0 +1,312 @@
+/// The web page: a frame around derived views and a little JavaScript. `style.blood` has its looks.
+namespace bloinker
+
+pub fn views<T: View>(all: Vec<T>) -> str {
+    let out = ""
+    for v in all { View.view_into(v, mut out) }
+    out
+}
+
+/// The queue as the page shows it: what is being worked on, what waits, then what failed, newest first.
+pub fn queue_html(jobs: Vec<Job>) -> str {
+    if jobs.len() == 0 { return "<p class=\"hint\">The queue is empty.</p>" }
+    let out = ""
+    for j in jobs { if j.state is .Working { View.view_into(j, mut out) } }
+    for j in jobs { if j.state is .Waiting { View.view_into(j, mut out) } }
+    for i in 0..jobs.len() {
+        let j = jobs[jobs.len() - 1 - i]
+        if j.state is .Failed { View.view_into(j, mut out) }
+    }
+    out
+}
+
+/// A heading over a grid of cards, or nothing without cards.
+pub fn cards_html<T: View>(title: str, all: Vec<T>) -> str {
+    if all.len() == 0 { return "" }
+    "<h2>$title</h2><div class=\"albums\">${views(all)}</div>"
+}
+
+/// The large card on top of a page.
+pub fn hero_html<T: View>(v: T) -> str { "<div class=\"hero\">${view(v)}</div>" }
+
+/// Links to the parts of a page: their names and addresses, and which one is open.
+pub fn tabs_html(tabs: Vec<(str, str)>, open: u64) -> str {
+    let out = "<nav class=\"tabs\">"
+    for i in 0..tabs.len() {
+        let (name, path) = tabs[i].clone()
+        let here = if i == open { " aria-current=\"page\"" } else { "" }
+        out.push("<a href=\"")
+        push_escaped(mut out, path)
+        out.push("\"$here>$name</a>")
+    }
+    out.push("</nav>")
+    out
+}
+
+/// A part of the page that the browser keeps up to date from `path`.
+pub fn polled(path: str, inner: str) -> str { "<div data-poll=\"$path\">$inner</div>" }
+
+priv fn button_html(action: str, words: str) -> str { "<button type=\"button\" data-do=\"$action\">$words</button>" }
+
+pub fn log_html(lines: Vec<str>) -> str {
+    if lines.len() == 0 { return message_html("Nothing happened yet.") }
+    let all: Vec<LogLine> = [LogLine { text: l.clone() } for l in lines]
+    "<ul class=\"lines\">${views(all)}</ul>"
+}
+
+pub fn discover_html() -> str {
+    "<h1>Discover</h1><p class=\"lead\">New music, based on what you play. Bloinker reads your public listening history on ListenBrainz, so it only needs your username there.</p>${view(Listener {})}"
+}
+
+/// A hunt: how far it is, what was found and what was not. `found` are the tracks to show.
+pub fn hunt_html(h: Hunt, found: Vec<Track>) -> str {
+    let out = "<h1>"
+    push_escaped(mut out, if h.user.is_empty() { "Imported playlist" } else { "Discover for ${h.user}" })
+    out.push("</h1>")
+    if h.preparing {
+        out.push("<p class=\"lead\">Looking at what you play. This takes up to a minute.</p>")
+        return out
+    }
+    if !h.problem.is_empty() {
+        out.push(message_html(h.problem))
+        out.push(button_html("PUT /api/hunts/${h.id}/again", "Try again"))
+        return out
+    }
+    let waiting: u64 = 0
+    let failed: u64 = 0
+    let lost: Vec<Lost> = []
+    for f in h.finds {
+        match f.state {
+            .Waiting => waiting += 1
+            .Failed => failed += 1
+            .Missing => lost.push(Lost { title: f.wanted.title.clone(), artist: std.text.join(f.wanted.artists, ", ") })
+            .Found => {}
+        }
+    }
+    let total = h.finds.len()
+    if total == 0 && h.artists.len() == 0 {
+        out.push(message_html("ListenBrainz knows too little about what you play. Listen some more and try again."))
+        out.push(button_html("PUT /api/hunts/${h.id}/again", "Try again"))
+        return out
+    }
+    let fresh: u64 = 0
+    for t in found { if !t.owned { fresh += 1 } }
+    out.push("<div class=\"tools\"><p>")
+    out.push(if waiting > 0 { "Looked up ${total - waiting} of $total songs." } else { "Found ${total - lost.len() - failed} of $total songs." })
+    out.push("</p>")
+    if fresh > 0 { out.push(button_html("PUT /api/hunts/${h.id}/queue", "Yoink all $fresh")) }
+    if waiting == 0 && !h.user.is_empty() { out.push(button_html("PUT /api/hunts/${h.id}/again", "New suggestions")) }
+    if waiting == 0 && h.user.is_empty() && failed > 0 { out.push(button_html("PUT /api/hunts/${h.id}/again", "Search the $failed that failed again")) }
+    out.push("</div>")
+    if h.artists.len() > 0 { out.push("<h2>Artists to try</h2><ul class=\"chips\">${views(h.artists)}</ul>") }
+    if found.len() > 0 { out.push("<h2>Songs</h2>${views(found)}") }
+    if h.user.is_empty() && lost.len() > 0 { out.push("<h2>Not found</h2><ul class=\"lines\">${views(lost)}</ul>") }
+    out
+}
+
+/// One line of text in place of results.
+pub fn message_html(text: str) -> str {
+    let out = "<p class=\"message\">"
+    push_escaped(mut out, text)
+    out.push("</p>")
+    out
+}
+
+pub fn page_html(search: Search, main: str, jobs: Vec<Job>) -> str { frame_html(search, main, jobs, false) }
+
+/// The only page with the links to Discover, Import and Log.
+pub fn home_html(search: Search, main: str, jobs: Vec<Job>) -> str { frame_html(search, main, jobs, true) }
+
+priv fn frame_html(search: Search, main: str, jobs: Vec<Job>, home: bool) -> str {
+    let out = HEAD.clone()
+    out.push(STYLE)
+    out.push("</style>")
+    out.push(filters())
+    out.push("<aside><a class=\"mark\" href=\"/\"><b>Bloinker</b><i>Yoinker, written in Blood</i></a>")
+    View.view_into(search, mut out)
+    // Always there, because the script swaps it along with the page.
+    out.push(if home { "<nav id=\"menu\">" } else { "<nav id=\"menu\" hidden>" })
+    out.push("<a href=\"/discover\">Discover</a><a href=\"/import\">Import</a><a href=\"/log\">Log</a></nav>")
+    out.push("<p id=\"status\" role=\"status\"></p><details><summary>Queue <span id=\"left\"></span></summary><div id=\"queue\">")
+    out.push(queue_html(jobs))
+    out.push("</div></details></aside><dialog id=\"loading\" closedby=\"none\" aria-labelledby=\"loading-text\"><i></i><p id=\"loading-text\">Loading…</p></dialog>")
+    out.push("<dialog id=\"album\" aria-label=\"Album\"><button type=\"button\" id=\"shut\">Close</button><div tabindex=\"-1\" autofocus></div><p role=\"status\"></p></dialog><main>")
+    out.push(main)
+    out.push("</main>${PLAYER}<script>")
+    out.push(SCRIPT)
+    out.push(STYLE_SCRIPT)
+    out.push("</script></html>")
+    out
+}
+
+/// The page in front of everything when a login is set. `to` is where to go afterwards.
+pub fn login_html(to: str, failed: bool) -> str {
+    let out = HEAD.clone()
+    out.push(STYLE)
+    out.push("</style>")
+    out.push(filters())
+    out.push("<div class=\"door\"><span class=\"mark\"><b>Bloinker</b><i>Yoinker, written in Blood</i></span>")
+    if failed { out.push("<p>The login failed. Try again.</p>") }
+    out.push("<form class=\"ask\" action=\"/login/start\"><input type=\"hidden\" name=\"to\" value=\"")
+    push_escaped(mut out, to)
+    out.push("\"><button>Log in</button></form></div></html>")
+    out
+}
+
+pub const IMPORT: str = r##"<h1>Import a playlist</h1><p class="lead">Bloinker finds the songs of a Spotify playlist. Save the playlist as a CSV file with <a href="https://exportify.app" target="_blank" rel="noopener">Exportify</a>, then choose that file here.</p>
+<form class="ask" data-import><input type="file" accept=".csv,text/csv" required aria-label="CSV file from Exportify"><button>Find songs</button></form>"##
+
+priv const PLAYER: str = r##"<footer id="player" hidden><img alt=""><p><b></b><span></span></p>
+<button type="button" id="toggle">Pause</button><time>0:00</time><input type="range" min="0" max="1" value="0" step="1" aria-label="Position"><time>0:00</time>
+<button type="button" id="keep">Yoink</button><button type="button" id="close">Close</button><audio preload="none"></audio></footer>"##
+
+priv const HEAD: str = r##"<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Music Bloinker</title><link rel="icon" href="data:,"><style>"##
+
+
+priv const SCRIPT: str = r##"
+const $ = id => document.getElementById(id);
+const say = text => { for (const line of document.querySelectorAll("[role=status]")) line.textContent = text; };
+const problems = { 401: "You are logged out. Reload the page to log in again.", 404: "That is no longer there.", 502: "The source did not answer. Try again in a moment." };
+const explain = e => say(e instanceof TypeError ? "Bloinker is not running." : e.message);
+
+// Parts that change by themselves: the queue, and what the server marked with data-poll.
+const shown = new WeakMap();
+// The queue stays closed until it is clicked, so its title says how much is left.
+const count = () => { const left = document.querySelectorAll("#queue .Waiting, #queue .Working").length; $("left").textContent = left ? left + " to go" : ""; };
+async function renew(element, path) {
+  const r = await fetch(path);
+  if (!r.ok) return;
+  const html = await r.text();
+  if (html !== shown.get(element)) { element.innerHTML = html; shown.set(element, html); mark(); count(); }
+}
+const refresh = () => Promise.all([renew($("queue"), "/queue"), ...[...document.querySelectorAll("[data-poll]")].map(p => renew(p, p.dataset.poll))]);
+const poll = () => refresh().catch(() => {}).finally(() => setTimeout(poll, 2000));
+
+// Links and searches only replace the main part, so the music plays on.
+let visit = 0;
+const loading = $("loading");
+// For browsers that do not know closedby yet.
+loading.oncancel = event => event.preventDefault();
+async function load(url, show) {
+  const mine = ++visit;
+  say("");
+  if (!loading.open) loading.showModal();
+  try {
+    const r = await fetch(url);
+    // The login is over: opening the page for real leads to the login and back.
+    if (r.status === 401) return location.assign(url);
+    const next = new DOMParser().parseFromString(await r.text(), "text/html");
+    if (mine !== visit) return;
+    // First, because closing gives the focus back.
+    loading.close();
+    show(next, r.url);
+    mark();
+  } catch (e) { if (mine === visit) explain(e); } finally { if (mine === visit) loading.close(); }
+}
+// `how` is what to do with the history: "pushState", "replaceState" or nothing.
+const go = (url, how = "pushState") => load(url, (next, at) => {
+  album.close();
+  for (const part of ["main", ".search", "#menu"]) document.querySelector(part).replaceWith(next.querySelector(part));
+  if (how) { history[how](null, "", at); scrollTo(0, 0); }
+  greet();
+});
+addEventListener("popstate", () => go(location.href, ""));
+
+// Albums open over the page you are on. Their own page is there for a new tab or a bookmark.
+const album = $("album");
+const peek = url => load(url, next => {
+  album.querySelector("div").replaceChildren(...next.querySelector("main").childNodes);
+  if (!album.open) album.showModal();
+});
+$("shut").onclick = () => album.close();
+// The dialog has no padding, so only a click next to it lands on the dialog itself.
+album.onclick = event => { if (event.target === album) album.close(); };
+
+// Every derived button carries its own request, such as "PUT /api/queue/tracks/1".
+async function send(button) {
+  const [method, path] = button.dataset.do.split(" ");
+  button.disabled = true;
+  try {
+    const r = await fetch(path, { method });
+    if (!r.ok) throw new Error(problems[r.status] || "That did not work (" + r.status + ").");
+    const text = await r.text(), added = text ? JSON.parse(text).added : undefined;
+    say(added === undefined ? "" : added === 0 ? "Already in the queue." : added === 1 ? "Added 1 track." : "Added " + added + " tracks.");
+    if (added) spatter(button);
+    if (button.closest("#album .hero")) album.close();
+    await refresh();
+  } catch (e) { explain(e); } finally { button.disabled = false; }
+}
+
+document.addEventListener("click", event => {
+  const play = event.target.closest("[data-play]"), button = event.target.closest("[data-do]"), link = event.target.closest("a[href^='/']");
+  if (play) return start(play);
+  if (button) return send(button);
+  if (link && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); (link.pathname.startsWith("/albums/") ? peek : go)(link.href); }
+});
+document.addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = event.target;
+  if (!("import" in form.dataset)) {
+    const fields = new URLSearchParams(new FormData(form));
+    if (fields.get("user")) localStorage.setItem("listener", fields.get("user"));
+    return go(form.querySelector("[formaction]").getAttribute("formaction") + "?" + fields);
+  }
+  try {
+    const csv = await form.querySelector("input").files[0].text();
+    const r = await fetch("/api/import", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(csv) });
+    if (!r.ok) throw new Error(r.status === 413 ? "That file is too large." : "That did not work (" + r.status + ").");
+    const { hunt, problem } = await r.json();
+    if (problem) throw new Error(problem);
+    go("/hunts/" + hunt);
+  } catch (e) { explain(e); }
+});
+// Choosing another kind repeats the last search for it. Going back skips these.
+document.addEventListener("change", async event => {
+  const last = new URLSearchParams(location.search).get("q");
+  if (!event.target.matches(".search [name=kind]") || location.pathname !== "/" || !last) return;
+  await go("/?" + new URLSearchParams({ q: last, kind: event.target.value }), "replaceState");
+  // The form is a new one now, so the arrow keys need their place back.
+  document.querySelector(".search :checked").focus();
+});
+const greet = () => { const user = document.querySelector("[name=user]"); if (user && !user.value) user.value = localStorage.getItem("listener") || ""; };
+
+// The player. It takes everything it shows from the card whose button was pressed.
+const player = $("player"), sound = player.querySelector("audio"), [now, end] = player.querySelectorAll("time"), slider = player.querySelector("input");
+let playing = "", moving = false;
+// The style sheet draws the bar up to --at.
+const draw = () => slider.style.setProperty("--at", slider.max > 0 ? slider.value / slider.max : 0);
+const clock = s => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+function mark() {
+  for (const b of document.querySelectorAll("[data-play]")) {
+    const on = b.dataset.play === playing && !sound.paused;
+    b.setAttribute("aria-pressed", on); b.setAttribute("aria-label", on ? "Pause" : "Play");
+  }
+  $("toggle").textContent = sound.paused ? "Play" : "Pause";
+}
+const toggle = () => sound.paused ? sound.play().catch(() => {}) : sound.pause();
+function start(button) {
+  if (button.dataset.play === playing && !sound.error) return toggle();
+  const card = button.closest("article"), text = name => card.querySelector("." + name)?.textContent || "";
+  playing = button.dataset.play;
+  player.hidden = false;
+  player.querySelector("img").src = card.querySelector("img.cover")?.src || "data:,";
+  player.querySelector("b").textContent = text("title");
+  player.querySelector("span").textContent = text("artist");
+  $("keep").dataset.do = card.querySelector("[data-do]").dataset.do;
+  $("keep").hidden = !!card.querySelector(".owned");
+  now.textContent = "0:00"; end.textContent = text("duration"); slider.value = 0; draw();
+  sound.src = playing; toggle();
+  if ("mediaSession" in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: text("title"), artist: text("artist"), album: text("album") });
+}
+$("toggle").onclick = toggle;
+$("close").onclick = () => { sound.pause(); sound.removeAttribute("src"); sound.load(); playing = ""; player.hidden = true; mark(); };
+slider.oninput = () => { moving = true; draw(); now.textContent = clock(slider.value); };
+slider.onchange = () => { sound.currentTime = slider.value; moving = false; };
+for (const e of ["play", "pause", "ended"]) sound.addEventListener(e, mark);
+sound.ondurationchange = () => { if (isFinite(sound.duration)) { slider.max = Math.floor(sound.duration); draw(); end.textContent = clock(sound.duration); } };
+sound.ontimeupdate = () => { if (!moving) { slider.value = sound.currentTime; draw(); now.textContent = clock(sound.currentTime); } };
+sound.onerror = () => { if (playing) { player.querySelector("span").textContent = "This one cannot be played."; mark(); } };
+greet(); poll();
+"##

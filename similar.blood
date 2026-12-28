@@ -1,0 +1,98 @@
+/// Artists that people play together with a given artist, according to ListenBrainz, looked up on
+/// the music sources.
+namespace bloinker
+
+priv const SIMILAR_ARTISTS: u64 = 20
+/// Searches at the same time.
+priv const AT_ONCE: u64 = 4
+
+pub struct Similar {
+    pub artists: Vec<Artist> = []
+    /// Why some may be missing.
+    pub problem: str = ""
+}
+
+/// The MusicBrainz ids of everyone called `name`.
+priv fn ids_of(name: str, base: str) -> Vec<str> needs { http.Call, std.tasks.Tasks } fails { Failure } {
+    let api = MusicBrainz.Http.Client { base: base.clone() }
+    let tries: u64 = 1
+    loop {
+        match (try api.artists("artist:\"${quoted(name)}\"", "json", 10, AGENT)) {
+            .Ok(found) => return [a.id.clone() for a in found.artists if norm_artist(a.name) == norm_artist(name)]
+            .Err(e) => {
+                if tries == 5 || !e.is_retryable() { fail Failure { reason: "MusicBrainz is too busy" } }
+                std.tasks.sleep(std.time.millis(RETRY_MS)) catch { std.tasks.Cancelled {} => fail Failure { reason: "cancelled" } }
+                tries += 1
+            }
+        }
+    }
+}
+
+/// Most similar first.
+pub fn similar_names(name: str, from: Outside) -> Vec<str> needs { http.Call, std.tasks.Tasks } fails { Failure } {
+    let ids = ids_of(name, from.musicbrainz)?
+    if ids.len() == 0 { return [] }
+    let labs = ListenBrainzLabs.Http.Client { base: from.labs.clone() }
+    let ask = LbArtistsAsk { artist_mbids: ids, algorithm: LIKE_ARTISTS }
+    let found = patiently({ => try labs.similar_artists([ask.clone()], AGENT) }) catch {
+        _ => fail Failure { reason: "ListenBrainz did not answer" }
+    }
+    // Several artists can share a name: the one with the most listening behind it is meant.
+    let totals: Map<str, f64> = Map.new()
+    let best = ""
+    for a in found {
+        let seed = a.reference_mbid.clone() ?? ""
+        totals.insert(seed.clone(), (totals.get(seed) ?? 0.0) + a.score)
+    }
+    for seed in totals.keys() { if best.is_empty() || (totals.get(seed) ?? 0.0) > (totals.get(best) ?? 0.0) { best = seed.clone() } }
+    let theirs = [a.clone() for a in found if (a.reference_mbid.clone() ?? "") == best]
+    theirs.sort_by { a, b => b.score.cmp(a.score) }
+    let names: Vec<str> = []
+    for a in theirs {
+        let one = a.name.clone() ?? ""
+        if names.len() < SIMILAR_ARTISTS && !one.is_empty() { names.push(one) }
+    }
+    names
+}
+
+priv struct Look { artist: Option<Artist>, problem: str }
+
+/// Brings its own `http.Call`, because that cannot go along into a parallel task.
+priv fn look_up(source: Sources, name: str) -> Look needs { http.Client } {
+    provide { http.Call.FromClient } {
+        match (try find_artists(source, name)) {
+            .Ok(found) => {
+                for a in found.items { if norm_artist(a.name) == norm_artist(name) { return Look { artist: .Some(a.clone()), problem: "" } } }
+                Look { artist: .None, problem: "" }
+            }
+            .Err(e) => Look { artist: .None, problem: e.reason.clone() }
+        }
+    }
+}
+
+/// Each name on the first source that has it. A source that fails is not asked again.
+pub fn on_sources(names: Vec<str>, sources: Vec<Sources>) -> Similar needs { http.Client, std.tasks.Tasks } {
+    let found: Vec<Option<Artist>> = [.None for _ in names]
+    let out = Similar {}
+    for source in sources {
+        let left: Vec<u64> = [i for i in 0..names.len() if found[i] is .None]
+        let at: u64 = 0
+        while at < left.len() {
+            let now: Vec<u64> = [left[i] for i in at..std.num.min(at + AT_ONCE, left.len())]
+            let asked: Vec<str> = [names[i].clone() for i in now]
+            let looks = std.tasks.par_map(asked) { name => look_up(source, name) }
+            let problem = ""
+            for i in 0..now.len() {
+                found[now[i]] = looks[i].artist.clone()
+                if !looks[i].problem.is_empty() { problem = looks[i].problem.clone() }
+            }
+            if !problem.is_empty() {
+                out.problem = problem
+                break
+            }
+            at += AT_ONCE
+        }
+    }
+    for f in found { if f is .Some(a) { out.artists.push(a.clone()) } }
+    out
+}

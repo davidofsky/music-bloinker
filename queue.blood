@@ -1,0 +1,83 @@
+/// The download queue, shared by the web server and the download task.
+namespace bloinker
+
+/// Failed jobs kept in the list.
+priv const KEEP_FAILED: u64 = 100
+
+pub shareable service Queue {
+    /// Adds the tracks that are not already waiting or working, and says how many that were.
+    fn add(tracks: Vec<Track>) -> u64
+    fn list() -> Vec<Job>
+    /// Forgets a job. A job being worked on stays, and so does the answer `false`.
+    fn remove(id: u64) -> bool
+    /// The next waiting job, now marked as working.
+    fn take() -> Option<Job>
+    /// A job that is done leaves the queue. One that failed stays, with the reason in `note`.
+    fn finish(id: u64, state: JobState, note: str)
+}
+
+priv struct Jobs { next: u64, all: Vec<Job> }
+
+priv fn is_open(j: Job) -> bool { j.state is .Waiting | .Working }
+
+pub layer Queue.Memory: Queue {
+    let jobs: std.sync.Mutex<Jobs> = std.sync.Mutex.new(Jobs { next: 1, all: [] })
+
+    fn add(tracks: Vec<Track>) -> u64 {
+        jobs.with { mut q =>
+            let added: u64 = 0
+            for t in tracks {
+                let queued = for j in q.all { if is_open(j) && j.track.id == t.id { break true } } else { false }
+                if queued { continue }
+                q.all.push(Job { id: q.next, track: t.clone() })
+                q.next += 1
+                added += 1
+            }
+            added
+        }
+    }
+
+    fn list() -> Vec<Job> { jobs.with { q => q.all.clone() } }
+
+    fn remove(id: u64) -> bool {
+        jobs.with { mut q =>
+            let before = q.all.len()
+            q.all.retain { j => j.id != id || j.state is .Working }
+            q.all.len() < before
+        }
+    }
+
+    fn take() -> Option<Job> {
+        jobs.with { mut q =>
+            for i in 0..q.all.len() {
+                if q.all[i].state is .Waiting {
+                    q.all[i].state = .Working
+                    return .Some(q.all[i].clone())
+                }
+            }
+            .None
+        }
+    }
+
+    fn finish(id: u64, state: JobState, note: str) {
+        jobs.with { mut q =>
+            if state is .Done {
+                q.all.retain { j => j.id != id }
+                return
+            }
+            for j in mut q.all {
+                if j.id == id {
+                    j.state = state
+                    j.note = note.clone()
+                }
+            }
+            let failed: u64 = 0
+            for j in q.all { if !is_open(j) { failed += 1 } }
+            while failed > KEEP_FAILED {
+                let oldest = q.all.find_index({ j => !is_open(j) }) ?? break
+                let _ = q.all.remove(oldest) catch { std.NotFound {} => break }
+                failed -= 1
+            }
+        }
+    }
+}

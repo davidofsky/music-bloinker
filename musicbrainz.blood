@@ -1,0 +1,65 @@
+/// MusicBrainz: genres, which NetEase does not have, and the ids of artists. A second generated client.
+namespace bloinker
+
+@derive(std.Json)
+pub struct MbTag { pub name: str, pub count: i64 = 0 }
+@derive(std.Json)
+pub struct MbGroup { pub title: str = "", pub tags: Vec<MbTag> = [] }
+@derive(std.Json)
+pub struct MbGroups {
+    @std.Json(rename: "release-groups") pub release_groups: Vec<MbGroup>
+}
+
+@derive(std.Json)
+pub struct MbArtist { pub id: str, pub name: str = "" }
+@derive(std.Json)
+pub struct MbArtists { pub artists: Vec<MbArtist> }
+
+@derive(http.Api)
+pub service MusicBrainz {
+    @http.get(path: "/ws/2/artist")
+    @http.query_params(query, fmt, limit)
+    @http.headers(agent: "User-Agent")
+    fn artists(query: str, fmt: str, limit: u64, agent: str) -> MbArtists
+
+    @http.get(path: "/ws/2/release-group")
+    @http.query_params(query, fmt, limit)
+    @http.headers(agent: "User-Agent")
+    fn release_groups(query: str, fmt: str, limit: u64, agent: str) -> MbGroups
+}
+
+pub const MUSICBRAINZ_URL: str = "https://musicbrainz.org"
+priv const AGENT: str = "bloinker-in-blood/0.1.0"
+/// Anyone can add tags, so only the most used ones count.
+priv const MAX_GENRES: u64 = 6
+
+priv fn quoted(text: str) -> str { text.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+/// MusicBrainz often answers 503 when it is busy, which soon passes.
+priv const ATTEMPTS: u64 = 3
+priv const RETRY_MS: i64 = 1_500
+
+/// Up to six genres, most used first.
+pub fn find_genres(base: str, album: Album) -> Vec<str> needs { http.Call, std.tasks.Tasks } fails { http.ClientError } {
+    if album.title.is_empty() || album.artist.is_empty() { return [] }
+    let query = "artist:\"${quoted(album.artist)}\" AND releasegroup:\"${quoted(album.title)}\""
+    if album.released.len() >= 4 { query.push(" AND firstreleasedate:${album.released[0..4]}") }
+    let api = MusicBrainz.Http.Client { base: base.clone() }
+    let tries: u64 = 1
+    let found = loop {
+        match (try api.release_groups(query, "json", 1, AGENT)) {
+            .Ok(answer) => break answer.clone()
+            .Err(e) => {
+                if tries == ATTEMPTS || !e.is_retryable() { fail e.clone() }
+                std.tasks.sleep(std.time.millis(RETRY_MS)) catch { std.tasks.Cancelled {} => fail e.clone() }
+                tries += 1
+            }
+        }
+    }
+    if found.release_groups.len() == 0 { return [] }
+    let tags = found.release_groups[0].tags.clone()
+    tags.sort_by { a, b => b.count.cmp(a.count) }
+    let names: Vec<str> = []
+    for t in tags { if names.len() < MAX_GENRES { names.push(t.name.clone()) } }
+    names
+}

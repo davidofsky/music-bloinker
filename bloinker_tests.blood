@@ -1,0 +1,215 @@
+/// The app against a fake NetEase: the derived client talks to the derived router in memory.
+namespace bloinker
+
+priv fn fake_song(id: u64, disc: str, number: u64) -> NcmSong {
+    NcmSong {
+        id, name: .Some("Song $id"), artists: .Some([NcmArtist { id: 1, name: .Some("Ada") }])
+        album: .Some(fake_album()), duration: .Some(200_999), number: .Some(number)
+        disc: .Some(disc.clone()), mark: .Some(17_180_139_520)
+    }
+}
+
+priv fn fake_album() -> NcmAlbum {
+    NcmAlbum {
+        id: 7, name: .Some("AC/DC: Live"), pic_url: .Some("http://p4.music.126.net/a/b.jpg")
+        publish_time: .Some(185_731_200_000), company: .Some("(C) Ada")
+        artist: .None, artists: .Some([NcmArtist { id: 1, name: .Some("Ada & Co") }])
+    }
+}
+
+priv fn fake_artist() -> NcmArtist {
+    NcmArtist { id: 1, name: .Some("Ada"), square_url: .Some("http://p4.music.126.net/a/ada.jpg") }
+}
+
+pub layer Netease.Fake: Netease {
+    fn artist(_id: u64) -> NcmArtistPage {
+        let songs: Vec<NcmSong> = [fake_song(n, "1", n) for n in 1..13]
+        NcmArtistPage { code: 200, artist: .Some(fake_artist()), hot_songs: .Some(songs) }
+    }
+    /// Two pages: an album, then a single.
+    fn releases(_id: u64, _limit: u64, offset: u64) -> NcmReleases {
+        let one = fake_album()
+        if offset > 0 {
+            one.id = 8
+            one.kind = .Some("Single")
+        }
+        NcmReleases { code: 200, hot_albums: .Some([one]), more: .Some(offset == 0) }
+    }
+    fn search(_keywords: str, kind: u64, _limit: u64) -> NcmSearch {
+        NcmSearch { code: 200, result: .Some(NcmFound {
+            songs: if kind == FIND_SONGS { .Some([NcmHit { id: 4 }, NcmHit { id: 5 }]) } else { .None }
+            albums: if kind == FIND_ALBUMS { .Some([fake_album()]) } else { .None }
+            artists: if kind == FIND_ARTISTS { .Some([fake_artist()]) } else { .None }
+        }) }
+    }
+    fn songs(ids: str) -> NcmSongs {
+        NcmSongs { code: 200, songs: .Some([fake_song(std.num.parse_u64(id) ?? 0, "", 1) for id in ids.split(",")]) }
+    }
+    fn album(id: u64) -> NcmAlbumPage {
+        if id != 7 { return NcmAlbumPage { code: 400, songs: .None, album: .None } }
+        let songs: Vec<NcmSong> = [fake_song(3, "02", 1), fake_song(2, "01", 2), fake_song(1, "1", 1)]
+        NcmAlbumPage { code: 200, songs: .Some(songs), album: .Some(fake_album()) }
+    }
+    fn files(_id: u64, _bitrate: u64) -> NcmFiles { NcmFiles { code: 200, data: .None } }
+}
+
+priv fn file(url: str, kind: str) -> NcmFile { NcmFile { url: .Some(url.clone()), kind: .Some(kind.clone()), free_trial_info: .None } }
+
+priv fn info() -> AlbumInfo { AlbumInfo { album: fake_album().to_album(), genres: ["rock", "live"] } }
+
+test "the API searches through the generated upstream client" {
+    provide { Netease.Fake, Netease.Http.App, http.Client.Stub(.empty()), http.Call.Loopback, std.tasks.PoolTasks, Queue.Memory, Hunts.Memory, Log.Memory, Logins.Memory, std.sys.MemFs, Api.Live(Sources { netease: ["http://local"] }, "/music", Outside {}) } {
+        let tracks = Api.tracks("song")?
+        assert [t.id.clone() for t in tracks] == ["4", "5"]
+        assert tracks[0].title == "Song 4" && tracks[0].artist == "Ada" && tracks[0].disc == 1
+        assert tracks[0].duration == 200 && !tracks[0].explicit
+        assert tracks[0].cover == "https://p4.music.126.net/a/b.jpg?param=640y640"
+        assert Api.albums("live")?[0].artist == "Ada & Co"
+        assert [t.id.clone() for t in Api.album_tracks("7")?] == ["1", "2", "3"]
+        assert (try Api.album_tracks("8")) == .Err(Upstream { reason: "NetEase answered code 400" })
+    }
+}
+
+test "only complete lossless files are accepted" {
+    let link = "http://m801.music.126.net/x.flac"
+    assert lossless_url(NcmFiles { code: 200, data: .Some([file(link, "flac")]) })? == "https://m801.music.126.net/x.flac"
+    assert (try lossless_url(NcmFiles { code: 200, data: .Some([file(link, "mp3")]) })) is .Err(_)
+    assert (try lossless_url(NcmFiles { code: 200, data: .Some([file("", "flac")]) })) is .Err(_)
+    assert (try lossless_url(NcmFiles { code: 200, data: .None })) is .Err(_)
+    let trial = std.json.decode<NcmFiles>(r#"{"code":200,"data":[{"url":"u","type":"flac","freeTrialInfo":{"start":0}}]}"#)?
+    assert (try lossless_url(trial)) == .Err(Failure { reason: "NetEase only offers a trial clip" })
+    assert secure("http://127.0.0.1/x") == "http://127.0.0.1/x"
+}
+
+test "release dates are days in China" {
+    assert release_date(.Some(185_731_200_000)) == "1975-11-21"
+    assert release_date(.None) == "" && release_date(.Some(-5)) == "" && release_date(.Some(std.i64.MAX / 2)) == ""
+}
+
+test "our own derived API queues and forgets tracks" {
+    provide { http.Client.Stub(.empty()) } {
+        provide { http.Call.FromClient, std.tasks.PoolTasks, Queue.Memory, Hunts.Memory, Log.Memory, Logins.Memory, std.sys.MemFs, Api.Live(Sources {}, "/music", Outside {}) } {
+            provide { Api.Http.App, http.Call.Loopback } {
+                let api = Api.Http.Client { base: "http://local" }
+                let song = fake_song(1, "01", 1).to_track()
+                assert api.enqueue([song.clone()])?.added == 1
+                assert api.enqueue([song])?.added == 0
+                let jobs = api.jobs()?
+                assert jobs.len() == 1 && jobs[0].state == .Waiting
+                let _ = api.forget(jobs[0].id)?
+                assert api.jobs()?.len() == 0
+                assert (try api.forget(99)) is .Err(http.ClientError.Response { status: 404, .. })
+                assert (try api.tracks("x")) is .Err(http.ClientError.Response { status: 502, .. })
+                assert api.page(.None, .None)?.status == 200
+            }
+        }
+    }
+}
+
+test "what is done leaves the queue and what failed stays" {
+    provide { Queue.Memory } {
+        let _ = Queue.add([fake_song(1, "01", 1).to_track(), fake_song(2, "01", 2).to_track(), fake_song(3, "01", 3).to_track()])
+        let .Some(first) = Queue.take() else { fail std.NotFound {} }
+        Queue.finish(first.id, .Done, "saved")
+        let .Some(second) = Queue.take() else { fail std.NotFound {} }
+        Queue.finish(second.id, .Failed, "no audio")
+        let left = Queue.list()
+        assert left.len() == 2
+        assert left[0].id == second.id && left[0].state == .Failed && left[0].note == "no audio"
+        assert left[1].state == .Waiting
+    }
+}
+
+test "a job being worked on cannot be removed" {
+    provide { Queue.Memory } {
+        let _ = Queue.add([fake_song(1, "01", 1).to_track(), fake_song(2, "01", 2).to_track()])
+        let .Some(job) = Queue.take() else { fail std.NotFound {} }
+        assert job.track.id == "1" && !Queue.remove(job.id)
+        Queue.finish(job.id, .Failed, "no")
+        assert Queue.list()[0].note == "no" && Queue.remove(job.id)
+    }
+}
+
+test "paths follow the template and stay inside the library" {
+    assert track_path(fake_song(1, "01", 3).to_track(), info()) == "Ada & Co/AC_DC_ Live/01.03 - Song 1"
+    assert safe_name("..") == "_.." && safe_name("") == "_" && safe_name(" a \n b ") == "a b"
+    assert !safe_name("../../etc/passwd").contains("/")
+}
+
+test "safe names are never empty, hidden or too long" (seed: u64, mut random: std.Tape) {
+    let name = safe_name(random.utf8(120))
+    assert !name.is_empty() && !name.starts_with(".") && !name.contains("/") && name.len() <= 201
+}
+
+test "tags reach ffmpeg as one argument each" {
+    let t = fake_song(1, "01", 3).to_track()
+    let args = ffmpeg_args(Encode { audio: "in", output: "out.flac" }, audio_tags(t, info()))
+    assert args.contains("album_artist=Ada & Co") && args.contains("genre=rock, live")
+    assert args.contains("copyright=(C) Ada") && args.contains("track=3")
+    assert args.contains("date=1975-11-21")
+}
+
+test "tags that are not known are left out" {
+    let nothing = AlbumInfo { album: Album { id: "1", title: "", artist: "" }, genres: [] }
+    let tags = audio_tags(Track { id: "1", title: "Halo", artist: "" }, nothing)
+    assert tags == [Tag { key: "title", value: "Halo" }, Tag { key: "explicit", value: "false" }]
+}
+
+test "settings names come from the fields" {
+    let names = EnvNames.env_names<Settings>()
+    assert names[1] == ("music_directory", "MUSIC_DIRECTORY")
+    assert source_list(" http://a/ ,, http://b") == ["http://a", "http://b"]
+}
+
+priv fn body(r: http.Response) -> str { if r.body is .Text(t) { t.clone() } else { "" } }
+
+test "pages are rendered from the derived views" {
+    provide { Netease.Fake, Netease.Http.App, http.Client.Stub(.empty()), http.Call.Loopback, std.tasks.PoolTasks, Queue.Memory, Hunts.Memory, Log.Memory, Logins.Memory, std.sys.MemFs, Api.Live(Sources { netease: ["http://local"] }, "/music", Outside {}) } {
+        let found = body(Api.page(.Some("a \"b\""), .Some("albums")))
+        assert found.contains("value=\"a &quot;b&quot;\"") && found.contains("href=\"/albums/7\">AC/DC: Live</a>")
+        let album = body(Api.album_page("7"))
+        assert album.contains("data-do=\"PUT /api/queue/albums/7\"") && album.contains("data-do=\"PUT /api/queue/tracks/3?album=7\"")
+        assert Api.album_page("8").status == 502
+        let home = body(Api.page(.None, .None))
+        assert home.contains("<nav id=\"menu\">") && home.contains("value=\"albums\" checked")
+        assert found.contains("<nav id=\"menu\" hidden>") && album.contains("<nav id=\"menu\" hidden>")
+        assert body(Api.page(.Some("live"), .None)).contains("href=\"/albums/7\">AC/DC: Live</a>")
+        assert Api.enqueue_track("4", .None)?.added == 1 && Api.enqueue_album("7")?.added == 3
+        assert body(Api.queue_part()).contains("<b class=\"Waiting\">Waiting</b>")
+        assert body(Api.queue_part()).contains("data-do=\"DELETE /api/queue/1\"")
+    }
+}
+
+test "the artist page shows top tracks, albums and singles" {
+    provide { Netease.Fake, Netease.Http.App, http.Client.Stub(.empty()), http.Call.Loopback, std.tasks.PoolTasks, Queue.Memory, Hunts.Memory, Log.Memory, Logins.Memory, std.sys.MemFs, Api.Live(Sources { netease: ["http://local"] }, "/music", Outside {}) } {
+        let page = body(Api.artist_page("1", .None))
+        let parts = page.split("<h2>")
+        assert parts.len() == 4
+        assert parts[0].contains("https://p4.music.126.net/a/ada.jpg?param=640y640")
+        assert parts[1].starts_with("Top tracks") && parts[1].contains("tracks/10?") && !parts[1].contains("tracks/11?")
+        assert parts[2].starts_with("Albums") && parts[2].contains("/albums/7\"") && !parts[2].contains("/albums/8\"")
+        assert parts[3].starts_with("Singles and EPs") && parts[3].contains("/albums/8\"")
+        assert body(Api.page(.Some("ada"), .Some("artists"))).contains("href=\"/artists/1\">Ada</a>")
+        assert body(Api.album_page("7")).contains("<a class=\"artist\" href=\"/artists/1\">Ada &amp; Co</a>")
+        assert Api.artist_page("0", .None).status == 404
+        assert parts[0].contains("<a href=\"/artists/1\" aria-current=\"page\">Music</a><a href=\"/artists/1?tab=similar\">Similar artists</a>")
+    }
+}
+
+test "similar artists come from the best known namesake and only when a source has them" {
+    provide { http.Client.Stub(.empty()), std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/ws/2/artist", 200, r#"{"artists":[{"id":"m1","name":"Ada"},{"id":"m2","name":"ADA"},{"id":"m3","name":"Ada Lane"}]}"#)
+        http.ClientStubCtrl.on_post("/similar-artists/json", 200, r#"[
+            {"name":"Wrong","score":9,"reference_mbid":"m2"},
+            {"name":"Bob","score":5,"reference_mbid":"m1"},{"name":"Nobody","score":7,"reference_mbid":"m1"},{"name":"The Cleo","score":8,"reference_mbid":"m1"}]"#)
+        http.ClientStubCtrl.on_get("/search", 200, r#"{"code":200,"result":{"artists":[{"id":1,"name":"Bob"},{"id":2,"name":"Cleo"}]}}"#)
+        let from = Outside { musicbrainz: "https://mb.example", labs: "https://labs.example" }
+        let names = provide { http.Call.FromClient } { similar_names("Ada", from)? }
+        assert names == ["The Cleo", "Nobody", "Bob"]
+        let found = on_sources(names, [Sources { netease: ["https://ncm.example"] }])
+        assert [a.id.clone() for a in found.artists] == ["2", "1"] && found.problem.is_empty()
+        // A source that fails leaves the others to it.
+        let half = on_sources(names, [Sources { qobuz: ["https://dead.example"] }, Sources { netease: ["https://ncm.example"] }])
+        assert half.artists.len() == 2 && !half.problem.is_empty()
+    }
+}

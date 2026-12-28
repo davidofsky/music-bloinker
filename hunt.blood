@@ -1,0 +1,204 @@
+/// Songs that are looked up in the background, because fifty searches take minutes:
+/// the suggestions of the Discover page and imported playlists.
+namespace bloinker
+
+/// Hunts kept in memory. The oldest makes room.
+priv const KEEP_HUNTS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum FindState { Waiting, Found, Missing, Failed }
+
+pub struct Find { pub wanted: Wanted, pub state: FindState = .Waiting, pub track: Option<Track> = .None }
+
+pub struct Hunt {
+    pub id: u64
+    /// The ListenBrainz user, or empty for an import.
+    pub user: str = ""
+    /// The suggestions still have to be made.
+    pub preparing: bool = false
+    /// Why the suggestions could not be made.
+    pub problem: str = ""
+    pub artists: Vec<Suggestion> = []
+    pub finds: Vec<Find> = []
+}
+
+pub enum Step { Prepare { id: u64, user: str }, Search { id: u64, at: u64, wanted: Wanted } }
+
+pub shareable service Hunts {
+    /// The hunt for `user`: the one there is, or a new one.
+    fn discover(user: str) -> u64
+    fn import(songs: Vec<Wanted>) -> u64
+    fn get(id: u64) -> Option<Hunt>
+    /// Makes new suggestions, or searches an import's failed songs again.
+    fn again(id: u64) -> bool
+    /// The next thing to do. Hunts take turns.
+    fn next() -> Option<Step>
+    fn prepared(id: u64, feed: Feed, problem: str)
+    fn answer(id: u64, at: u64, state: FindState, track: Option<Track>)
+}
+
+priv struct AllHunts { next: u64, all: Vec<Hunt> }
+
+priv fn add_hunt(mut h: AllHunts, user: str, preparing: bool, songs: Vec<Wanted>) -> u64 {
+    let id = h.next
+    h.next += 1
+    while h.all.len() >= KEEP_HUNTS {
+        let oldest: u64 = 0
+        for i in 0..h.all.len() { if h.all[i].id < h.all[oldest].id { oldest = i } }
+        let _ = h.all.remove(oldest) catch { std.NotFound {} => break }
+    }
+    h.all.push(Hunt { id, user: user.clone(), preparing, finds: [Find { wanted: w.clone() } for w in songs] })
+    id
+}
+
+pub layer Hunts.Memory: Hunts {
+    let hunts: std.sync.Mutex<AllHunts> = std.sync.Mutex.new(AllHunts { next: 1, all: [] })
+
+    fn discover(user: str) -> u64 {
+        hunts.with { mut h =>
+            for known in h.all { if known.user.lower() == user.lower() && known.problem.is_empty() { return known.id } }
+            h.all.retain { old => old.user.lower() != user.lower() }
+            add_hunt(mut h, user, true, [])
+        }
+    }
+
+    fn import(songs: Vec<Wanted>) -> u64 { hunts.with { mut h => add_hunt(mut h, "", false, songs) } }
+
+    fn get(id: u64) -> Option<Hunt> {
+        hunts.with { h =>
+            for one in h.all { if one.id == id { return .Some(one.clone()) } }
+            .None
+        }
+    }
+
+    fn again(id: u64) -> bool {
+        hunts.with { mut h =>
+            for one in mut h.all {
+                if one.id != id { continue }
+                if one.user.is_empty() {
+                    for f in mut one.finds { if f.state is .Failed { f.state = .Waiting } }
+                } else {
+                    one.preparing = true
+                    one.problem = ""
+                    one.finds = []
+                    one.artists = []
+                }
+                return true
+            }
+            false
+        }
+    }
+
+    fn next() -> Option<Step> {
+        hunts.with { mut h =>
+            for i in 0..h.all.len() {
+                let step: Option<Step> = if h.all[i].preparing {
+                    .Some(.Prepare { id: h.all[i].id, user: h.all[i].user.clone() })
+                } else {
+                    for at in 0..h.all[i].finds.len() {
+                        if h.all[i].finds[at].state is .Waiting {
+                            break .Some(.Search { id: h.all[i].id, at, wanted: h.all[i].finds[at].wanted.clone() })
+                        }
+                    } else { .None }
+                }
+                if step is .Some(_) {
+                    // To the back of the line.
+                    let turn = h.all[i].clone()
+                    let _ = h.all.remove(i) catch { std.NotFound {} => return .None }
+                    h.all.push(turn)
+                    return step
+                }
+            }
+            .None
+        }
+    }
+
+    fn prepared(id: u64, feed: Feed, problem: str) {
+        hunts.with { mut h =>
+            for one in mut h.all {
+                if one.id != id { continue }
+                one.preparing = false
+                one.problem = problem.clone()
+                one.artists = feed.artists.clone()
+                one.finds = [Find { wanted: w.clone() } for w in feed.tracks]
+            }
+        }
+    }
+
+    fn answer(id: u64, at: u64, state: FindState, track: Option<Track>) {
+        hunts.with { mut h =>
+            for one in mut h.all {
+                if one.id == id && at < one.finds.len() {
+                    one.finds[at].state = state
+                    one.finds[at].track = track.clone()
+                }
+            }
+        }
+    }
+}
+
+/// Works on the hunts until its scope is cancelled.
+pub fn run_hunts(settings: Settings, from: Outside) needs { Hunts, Log, http.Call, std.sys.Stdio, std.tasks.Tasks } {
+    let sources = one_by_one(sources_of(settings))
+    loop {
+        match Hunts.next() {
+            .None => std.tasks.sleep(std.time.millis(300)) catch { std.tasks.Cancelled {} => return }
+            .Some(.Prepare { id, user }) => match (try build_feed(user, from)) {
+                .Ok(feed) => {
+                    log("Discover for $user: ${feed.tracks.len()} songs, ${feed.artists.len()} artists")
+                    Hunts.prepared(id, feed, "")
+                }
+                .Err(e) => {
+                    log("Discover for $user failed: ${e.reason}")
+                    Hunts.prepared(id, Feed { tracks: [], artists: [] }, e.reason)
+                }
+            }
+            .Some(.Search { id, at, wanted }) => {
+                let found: Option<Track> = .None
+                let failed = false
+                for source in sources {
+                    match (try find_tracks(source, search_words(wanted))) {
+                        .Ok(results) => found = best_match(results.items, wanted)
+                        .Err(e) => {
+                            failed = true
+                            log("Searching ${wanted.title} failed: ${e.reason}")
+                        }
+                    }
+                    if found is .Some(_) { break }
+                }
+                // Missing only when every source had a look.
+                Hunts.answer(id, at, if found is .Some(_) { .Found } else if failed { .Failed } else { .Missing }, found)
+            }
+        }
+    }
+}
+
+/// A song in a playlist exported by Exportify. It translates the names of its columns, but never
+/// changes their order.
+@derive(Csv, Eq, Show)
+pub struct ExportedSong {
+    @bloinker.Csv(column: 0) pub uri: str
+    @bloinker.Csv(column: 1) pub title: str
+    @bloinker.Csv(column: 3) pub artists: Vec<str>
+    @bloinker.Csv(column: 5) pub album: str
+    @bloinker.Csv(column: 12) pub milliseconds: u64
+}
+
+pub fn read_playlist(text: str) -> Vec<Wanted> fails { Failure } {
+    let out: Vec<Wanted> = []
+    let seen: Set<str> = Set.new()
+    for row in parse_csv(if text.starts_with("\u{feff}") { text[3..] } else { text }) {
+        let song = Csv.from_row<ExportedSong>(row)
+        if song.uri.starts_with("spotify:album:") {
+            fail Failure { reason: "This is Exportify's list of saved albums. Export a playlist or your Liked Songs instead." }
+        }
+        // The header and podcast episodes.
+        if !song.uri.starts_with("spotify:track:") && !song.uri.starts_with("spotify:local:") { continue }
+        if song.title.is_empty() || song.artists.len() == 0 || !seen.insert(song.uri.clone()) { continue }
+        out.push(Wanted {
+            title: song.title.clone(), artists: song.artists.clone(), album: song.album.clone(), seconds: song.milliseconds / 1000
+        })
+    }
+    if out.len() == 0 { fail Failure { reason: "No songs found. Use a CSV file made with Exportify." } }
+    out
+}

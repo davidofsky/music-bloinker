@@ -1,0 +1,77 @@
+/// The door: who gets in, and what an id token has to say.
+namespace bloinker
+
+priv const NOW: i64 = 1_000
+
+priv fn test_oidc() -> Oidc {
+    Oidc { url: "https://music.test", secret: "0123456789abcdef0123456789abcdef", issuer: "https://id.test", client_id: "bloinker", client_secret: "s" }
+}
+
+priv fn token_of(claims: str) -> str { "e30.${std.enc.base64_str(claims, .UrlNoPad)}.c2ln" }
+
+priv fn refusal(claims: str) -> str {
+    try { check_token(test_oidc(), "https://id.test", token_of(claims), "n1", NOW)?; "" } catch { Failure { reason } => reason }
+}
+
+test "an id token must be from the provider, for us, for this login and not expired" {
+    assert refusal(r#"{"iss":"https://id.test","sub":"ada","aud":"bloinker","exp":2000,"nonce":"n1"}"#) == ""
+    assert refusal(r#"{"iss":"https://id.test","sub":"ada","aud":["bloinker"],"exp":2000.5,"nonce":"n1"}"#) == ""
+    assert refusal(r#"{"iss":"https://id.test","sub":"ada","aud":["x","bloinker"],"azp":"bloinker","exp":2000,"nonce":"n1"}"#) == ""
+    assert refusal(r#"{"iss":"https://evil.test","sub":"ada","aud":"bloinker","exp":2000,"nonce":"n1"}"#).contains("someone else")
+    assert refusal(r#"{"iss":"https://id.test","sub":"ada","aud":"other","exp":2000,"nonce":"n1"}"#).contains("another app")
+    assert refusal(r#"{"iss":"https://id.test","sub":"ada","aud":["x","bloinker"],"azp":"x","exp":2000,"nonce":"n1"}"#).contains("another app")
+    assert refusal(r#"{"iss":"https://id.test","sub":"ada","aud":"bloinker","exp":1000,"nonce":"n1"}"#).contains("expired")
+    assert refusal(r#"{"iss":"https://id.test","sub":"ada","aud":"bloinker","exp":2000,"nonce":"n2"}"#).contains("another login")
+    assert refusal(r#"{"iss":"https://id.test","sub":"ada","aud":"bloinker","exp":2000}"#).contains("another login")
+    assert refusal(r#"{"iss":"https://id.test","aud":"bloinker","exp":2000,"nonce":"n1"}"#).contains("nobody")
+    assert refusal("nonsense").contains("unreadable")
+}
+
+test "after the login you only go to a page of this site" {
+    assert safe_path("/albums/7?a=b") == "/albums/7?a=b"
+    for bad in ["", "albums", "//evil.test", "https://evil.test", "/\\evil.test", "/a\r\nSet-Cookie: x=1", "/\t/evil.test", "/login", "/api/auth/callback/oidc"] {
+        assert safe_path(bad) == "/"
+    }
+}
+
+test "half a login stops the start" {
+    assert oidc_of(Settings {})? is .None
+    let s = Settings { auth_url: "https://music.test/", auth_secret: test_oidc().secret, auth_oidc_issuer: "https://id.test/", auth_oidc_client_id: "bloinker", auth_oidc_client_secret: "s" }
+    let .Some(o) = oidc_of(s)? else { assert false; return }
+    assert o.url == "https://music.test" && o.issuer == "https://id.test"
+    s.auth_oidc_client_secret = ""
+    assert (try oidc_of(s)) is .Err(e) && e.reason.contains("AUTH_OIDC_CLIENT_SECRET")
+    s.auth_oidc_client_secret = "s"
+    s.auth_secret = "short"
+    assert (try oidc_of(s)) is .Err(_)
+}
+
+test "without a session only the login page opens" {
+    provide { Netease.Fake, Netease.Http.App, http.Client.Stub(.empty()), http.Call.Loopback, std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Queue.Memory, Hunts.Memory, Log.Memory, Logins.Memory, std.sys.MemFs, Api.Live(Sources { netease: ["http://local"] }, "/music", Outside {}) } {
+        provide { Api.Http.App } {
+            provide { Guard(.Some(test_oidc())) } {
+                let page = http.call_req(http.TestReq.get("/albums/7?x=1").header("Accept", "text/html"))
+                assert page.status == 303 && (page.header("Location") ?? "") == "/login?to=%2Falbums%2F7%3Fx%3D1"
+                assert http.call_req(http.TestReq.get("/queue")).status == 401
+                assert http.call_req(http.TestReq.post("/api/queue")).status == 401
+                assert http.call_req(http.TestReq.get("/nowhere")).status == 401
+                let door = http.call_req(http.TestReq.get("/login?to=%2F%22%3E%3Cu%3E"))
+                assert door.status == 200 && door.body_text()?.contains("value=\"/&quot;&gt;&lt;u&gt;\"") && !door.body_text()?.contains("<u>")
+
+                let secret = test_oidc().secret
+                let good = http.Cookie.sign(secret, "session|60|")
+                assert http.call_req(http.TestReq.get("/queue").header("Cookie", "$SESSION=$good")).status == 200
+                for bad in [
+                    http.Cookie.sign(secret, "session|0|"), http.Cookie.sign(secret, "login|60|a|/"), http.Cookie.sign("another secret", "session|60|")
+                    "${good}0", "session|60|", ""
+                ] {
+                    assert http.call_req(http.TestReq.get("/queue").header("Cookie", "$SESSION=$bad")).status == 401
+                }
+                // A callback nobody here started.
+                let forged = http.call_req(http.TestReq.get("/api/auth/callback/oidc?code=a&state=b"))
+                assert forged.status == 303 && (forged.header("Location") ?? "") == "/login?failed=1" && !forged.has_header("Set-Cookie")
+            }
+            provide { Guard(.None) } { assert http.call_req(http.TestReq.get("/queue")).status == 200 }
+        }
+    }
+}

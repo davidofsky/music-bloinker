@@ -1,0 +1,224 @@
+/// Searching and browsing, whichever source an id belongs to.
+namespace bloinker
+
+pub struct Sources {
+    /// Base URLs of NeteaseCloudMusicApi servers.
+    pub netease: Vec<str> = []
+    /// Base URLs of Qobuz-DL sites.
+    pub qobuz: Vec<str> = []
+    pub account: QbAccount = QbAccount { email: "", password: "" }
+}
+
+pub fn sources_of(s: Settings) -> Sources {
+    Sources {
+        netease: source_list(s.netease_sources)
+        qobuz: source_list(s.qobuz_dl_sources)
+        account: QbAccount { email: s.qobuz_dl_email.clone(), password: s.qobuz_dl_password.clone() }
+    }
+}
+
+/// Qobuz's own id, or nothing when `id` is NetEase's.
+pub fn qobuz_id(id: str) -> Option<str> {
+    if id.starts_with(QOBUZ_MARK) { .Some(id[QOBUZ_MARK.len()..].clone()) } else { .None }
+}
+
+priv fn netease_id(id: str) -> u64 fails { Failure } {
+    std.num.parse_u64(id) catch { _ => fail Failure { reason: "no source has the id $id" } }
+}
+
+/// What the sources found, and why one of them did not answer.
+pub struct Found<T> { pub items: Vec<T>, pub problem: str = "" }
+
+/// Fails only when no source answers.
+priv fn joined<T: std.Clone>(s: Sources, from_qobuz: Result<Vec<T>, Failure>, from_netease: Result<Vec<T>, Failure>) -> Found<T> fails { Failure } {
+    let items: Vec<T> = []
+    let problems: Vec<str> = []
+    let answers: u64 = 0
+    if s.qobuz.len() > 0 {
+        match from_qobuz {
+            .Ok(all) => { answers += 1; for one in all { items.push(one.clone()) } }
+            .Err(e) => problems.push(e.reason.clone())
+        }
+    }
+    if s.netease.len() > 0 || s.qobuz.len() == 0 {
+        match from_netease {
+            .Ok(all) => { answers += 1; for one in all { items.push(one.clone()) } }
+            .Err(e) => problems.push(e.reason.clone())
+        }
+    }
+    let problem = std.text.join(problems, "; ")
+    if answers == 0 { fail Failure { reason: problem } }
+    Found { items, problem }
+}
+
+priv fn search_qobuz(s: Sources, q: str) -> QbFound needs { http.Call } fails { Failure } {
+    with_qobuz(s.qobuz) { site => try qobuz(site).search(q, 0) }?.data.clone()
+}
+
+priv fn qobuz_tracks(s: Sources, q: str) -> Vec<Track> needs { http.Call } fails { Failure } {
+    let found = search_qobuz(s, q)?.tracks ?? QbTracks {}
+    [t.to_track(.None) for t in found.items]
+}
+
+priv fn qobuz_albums(s: Sources, q: str) -> Vec<Album> needs { http.Call } fails { Failure } {
+    let found = search_qobuz(s, q)?.albums ?? QbAlbums {}
+    [a.to_album() for a in found.items]
+}
+
+priv fn qobuz_artists(s: Sources, q: str) -> Vec<Artist> needs { http.Call } fails { Failure } {
+    let found = search_qobuz(s, q)?.artists ?? QbArtists {}
+    [a.to_artist() for a in found.items]
+}
+
+/// NetEase's search results lack covers and track numbers, so the details are a second request.
+priv fn netease_tracks(s: Sources, q: str) -> Vec<Track> needs { http.Call } fails { Failure } {
+    let hits = with_sources(s.netease) { source => try netease(source).search(q, FIND_SONGS, FIND_LIMIT) }?
+    let songs = match hits.result { .Some(r) => r.songs.clone() ?? [], .None => [] }
+    let ids: Vec<u64> = [h.id for h in songs]
+    tracks_by_id(s, ids)?
+}
+
+priv fn tracks_by_id(s: Sources, ids: Vec<u64>) -> Vec<Track> needs { http.Call } fails { Failure } {
+    if ids.len() == 0 { return [] }
+    let texts: Vec<str> = ["$id" for id in ids]
+    let found = with_sources(s.netease) { source => try netease(source).songs(std.text.join(texts, ",")) }?
+    let details = found.songs ?? []
+    [d.to_track() for d in details]
+}
+
+priv fn netease_albums(s: Sources, q: str) -> Vec<Album> needs { http.Call } fails { Failure } {
+    let hits = with_sources(s.netease) { source => try netease(source).search(q, FIND_ALBUMS, FIND_LIMIT) }?
+    let found = match hits.result { .Some(r) => r.albums.clone() ?? [], .None => [] }
+    [a.to_album() for a in found]
+}
+
+priv fn netease_artists(s: Sources, q: str) -> Vec<Artist> needs { http.Call } fails { Failure } {
+    let hits = with_sources(s.netease) { source => try netease(source).search(q, FIND_ARTISTS, FIND_LIMIT) }?
+    let found = match hits.result { .Some(r) => r.artists.clone() ?? [], .None => [] }
+    [a.to_artist() for a in found]
+}
+
+pub fn find_tracks(s: Sources, q: str) -> Found<Track> needs { http.Call } fails { Failure } {
+    joined(s, try qobuz_tracks(s, q), try netease_tracks(s, q))?
+}
+
+pub fn find_albums(s: Sources, q: str) -> Found<Album> needs { http.Call } fails { Failure } {
+    joined(s, try qobuz_albums(s, q), try netease_albums(s, q))?
+}
+
+pub fn find_artists(s: Sources, q: str) -> Found<Artist> needs { http.Call } fails { Failure } {
+    joined(s, try qobuz_artists(s, q), try netease_artists(s, q))?
+}
+
+/// The sources one by one, for many searches in a row: a Qobuz-DL site allows 40 requests a
+/// minute, so it only gets what NetEase does not have.
+pub fn one_by_one(s: Sources) -> Vec<Sources> {
+    let out: Vec<Sources> = []
+    if s.netease.len() > 0 { out.push(Sources { netease: s.netease.clone() }) }
+    if s.qobuz.len() > 0 { out.push(Sources { qobuz: s.qobuz.clone(), account: s.account.clone() }) }
+    out
+}
+
+/// The track for `id`, from the album list when it is Qobuz's: there is no page for one track.
+pub fn find_track(s: Sources, id: str, album: str) -> Option<Track> needs { http.Call } fails { Failure } {
+    if qobuz_id(id) is .Some(_) {
+        let (_, tracks) = open_album(s, album)?
+        for t in tracks { if t.id == id { return .Some(t.clone()) } }
+        return .None
+    }
+    let found = tracks_by_id(s, [netease_id(id)?])?
+    if found.len() == 0 { .None } else { .Some(found[0].clone()) }
+}
+
+/// An album and its tracks in playing order.
+pub fn open_album(s: Sources, id: str) -> (Option<Album>, Vec<Track>) needs { http.Call } fails { Failure } {
+    let tracks: Vec<Track> = []
+    let album: Option<Album> = .None
+    if qobuz_id(id) is .Some(own) {
+        let page = with_qobuz(s.qobuz) { site => try qobuz(site).album(own) }?.encode()
+        let about = std.json.decode<QbAlbumPage>(page) catch { _ => fail Failure { reason: "ARCOD sent something unreadable" } }
+        let sheet = std.json.decode<QbSheetPage>(page) catch { _ => fail Failure { reason: "ARCOD sent something unreadable" } }
+        album = .Some(about.data.to_album())
+        let list = sheet.data.tracks ?? QbTracks {}
+        tracks = [t.to_track(album) for t in list.items]
+    } else {
+        let number = netease_id(id)?
+        let page = with_sources(s.netease) { source => try netease(source).album(number) }?
+        let songs = page.songs ?? []
+        tracks = [one.to_track() for one in songs]
+        if page.album is .Some(a) { album = .Some(a.to_album()) }
+    }
+    tracks.sort_by { a, b => if a.disc == b.disc { a.track.cmp(b.track) } else { a.disc.cmp(b.disc) } }
+    (album, tracks)
+}
+
+priv const TOP_TRACKS: u64 = 10
+priv const RELEASES_AT_ONCE: u64 = 100
+/// Enough for 1000 releases.
+priv const RELEASE_PAGES: u64 = 10
+
+/// What an artist's page shows.
+pub struct Works {
+    pub artist: Option<Artist> = .None
+    pub top: Vec<Track> = []
+    pub albums: Vec<Album> = []
+    pub singles: Vec<Album> = []
+    pub problem: str = ""
+}
+
+pub fn open_artist(s: Sources, id: str) -> Works needs { http.Call } fails { Failure } {
+    if qobuz_id(id) is .Some(own) { qobuz_artist(s, id, own)? } else { netease_artist(s, netease_id(id)?)? }
+}
+
+/// Only who it is, which for NetEase is a single request.
+pub fn who_is(s: Sources, id: str) -> Option<Artist> needs { http.Call } fails { Failure } {
+    if qobuz_id(id) is .Some(_) { return open_artist(s, id)?.artist }
+    let number = netease_id(id)?
+    match (with_sources(s.netease) { source => try netease(source).artist(number) }?).artist {
+        .Some(a) => .Some(a.to_artist())
+        .None => .None
+    }
+}
+
+priv fn netease_artist(s: Sources, id: u64) -> Works needs { http.Call } fails { Failure } {
+    let page = with_sources(s.netease) { source => try netease(source).artist(id) }?
+    let out = Works {}
+    if page.artist is .Some(a) { out.artist = .Some(a.to_artist()) }
+    let songs = page.hot_songs ?? []
+    for one in songs { if out.top.len() < TOP_TRACKS { out.top.push(one.to_track()) } }
+    for at in 0..RELEASE_PAGES {
+        let part = with_sources(s.netease) { source =>
+            try netease(source).releases(id, RELEASES_AT_ONCE, at * RELEASES_AT_ONCE)
+        }?
+        let found = part.hot_albums ?? []
+        for a in found { if a.is_single() { out.singles.push(a.to_album()) } else { out.albums.push(a.to_album()) } }
+        if !(part.more ?? false) { break }
+    }
+    out
+}
+
+priv fn qobuz_artist(s: Sources, id: str, own: str) -> Works needs { http.Call } fails { Failure } {
+    let out = Works {}
+    let albums = with_qobuz(s.qobuz) { site => try qobuz(site).releases(own, "album", 500) }?
+    out.albums = [a.to_album() for a in albums.data.items]
+    match (try with_qobuz(s.qobuz) { site => try qobuz(site).releases(own, "epSingle", 500) }) {
+        .Ok(found) => out.singles = [a.to_album() for a in found.data.items]
+        .Err(e) => out.problem = "Singles and EPs are missing: ${e.reason}"
+    }
+    // The name is only in the releases; the picture and the songs come from searching for it.
+    let name = for a in out.albums { if a.artist_id == id { break a.artist.clone() } } else {
+        for a in out.singles { if a.artist_id == id { break a.artist.clone() } } else { "" }
+    }
+    if name.is_empty() { return out }
+    out.artist = .Some(Artist { id: id.clone(), name: name.clone() })
+    if (try search_qobuz(s, name)) is .Ok(found) {
+        let people = found.artists ?? QbArtists {}
+        for p in people.items { if person_id(p) == id { out.artist = .Some(p.to_artist()) } }
+        let songs = found.tracks ?? QbTracks {}
+        for one in songs.items {
+            let t = one.to_track(.None)
+            if t.artist_id == id && out.top.len() < TOP_TRACKS { out.top.push(t) }
+        }
+    }
+    out
+}

@@ -1,0 +1,258 @@
+/// Qobuz through a Qobuz-DL site such as ARCOD: the second generated upstream client.
+namespace bloinker
+
+/// Ids of this source start with it, so an id alone tells where it belongs. NetEase's are numbers.
+pub const QOBUZ_MARK: str = "qobuz-"
+
+@derive(std.Json)
+pub struct QbImage { pub large: Option<str> = .None, pub medium: Option<str> = .None, pub small: Option<str> = .None }
+
+@derive(std.Json)
+pub struct QbPerson {
+    pub id: u64 = 0
+    /// Text, or `{"display": text}` in lists of releases.
+    pub name: Option<std.json.Value> = .None
+    pub image: Option<QbImage> = .None
+}
+
+@derive(std.Json)
+pub struct QbDates { pub original: Option<str> = .None }
+
+@derive(std.Json)
+pub struct QbAlbum {
+    /// Letters and digits, or in some answers a number.
+    pub id: std.json.Value
+    pub title: Option<str> = .None
+    pub artist: Option<QbPerson> = .None
+    pub image: Option<QbImage> = .None
+    pub release_date_original: Option<str> = .None
+    pub dates: Option<QbDates> = .None
+    pub copyright: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct QbTrack {
+    pub id: u64
+    pub title: Option<str> = .None
+    /// Such as `Remastered 2011` or `Live`.
+    pub version: Option<str> = .None
+    pub performer: Option<QbPerson> = .None
+    /// Missing in an album's own list.
+    pub album: Option<QbAlbum> = .None
+    pub duration: Option<u64> = .None
+    pub track_number: Option<u64> = .None
+    pub media_number: Option<u64> = .None
+    pub parental_warning: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct QbTracks { pub items: Vec<QbTrack> = [] }
+@derive(std.Json)
+pub struct QbAlbums { pub items: Vec<QbAlbum> = [] }
+@derive(std.Json)
+pub struct QbArtists { pub items: Vec<QbPerson> = [] }
+
+@derive(std.Json)
+pub struct QbFound {
+    pub tracks: Option<QbTracks> = .None
+    pub albums: Option<QbAlbums> = .None
+    pub artists: Option<QbArtists> = .None
+}
+
+/// The part of an album's page that is not in `QbAlbum`.
+@derive(std.Json)
+pub struct QbSheet { pub tracks: Option<QbTracks> = .None }
+
+@derive(std.Json)
+pub struct QbSearch { pub data: QbFound }
+@derive(std.Json)
+pub struct QbAlbumPage { pub data: QbAlbum }
+@derive(std.Json)
+pub struct QbSheetPage { pub data: QbSheet }
+@derive(std.Json)
+pub struct QbReleases { pub data: QbAlbums }
+@derive(std.Json)
+pub struct QbStream { pub url: Option<str> = .None }
+@derive(std.Json)
+pub struct QbAccount { pub email: str, pub password: str }
+@derive(std.Json)
+pub struct QbSession { pub token: Option<str> = .None }
+@derive(std.Json)
+pub struct QbProblem { pub error: Option<str> = .None }
+
+@derive(http.Api)
+pub service Qobuz {
+    /// Fifty tracks, albums and artists at once.
+    @http.get(path: "/api/get-music")
+    @http.query_params(q, offset)
+    fn search(q: str, offset: u64) -> QbSearch
+
+    /// The album with its tracks, as text because it is read in two parts.
+    @http.get(path: "/api/get-album")
+    @http.query_params(album_id)
+    fn album(album_id: str) -> std.json.Value
+
+    /// `release_type` is `album` or `epSingle`.
+    @http.get(path: "/api/get-releases")
+    @http.query_params(artist_id, release_type, limit)
+    fn releases(artist_id: str, release_type: str, limit: u64) -> QbReleases
+
+    @http.post(path: "/api/auth/login")
+    fn login(who: QbAccount) -> QbSession
+
+    /// A link to the sound that works for a while.
+    @http.get(path: "/api/player/stream/{id}")
+    @http.query_params(quality)
+    @http.headers(auth: "Authorization")
+    fn stream(id: str, quality: u64, auth: Option<str>) -> QbStream
+}
+
+pub fn qobuz(site: str) -> Qobuz.Http.Client { Qobuz.Http.Client { base: site.clone() } }
+
+/// Lossless, up to 24 bits and 192 kHz.
+pub const QOBUZ_BEST: u64 = 27
+/// MP3 at 320 kbps, for previews.
+pub const QOBUZ_PREVIEW: u64 = 5
+
+pub shareable service Logins {
+    /// The token for a site, or empty.
+    fn token(site: str) -> str
+    /// An empty token forgets the site.
+    fn keep(site: str, token: str)
+}
+
+pub layer Logins.Memory: Logins {
+    let tokens: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new())
+    fn token(site: str) -> str { tokens.with { all => all.get(site) ?? "" } }
+    fn keep(site: str, token: str) { tokens.with { mut all => all.insert(site.clone(), token.clone()) } }
+}
+
+/// The site's own words, when it sent any.
+priv fn qobuz_problem(e: http.ClientError) -> str {
+    if e is .Response { status, body, .. } {
+        if (try std.json.decode<QbProblem>(std.text.from_utf8(body) ?? "")) is .Ok(p) {
+            if p.error is .Some(words) { return "ARCOD says: $words" }
+        }
+        return "ARCOD answered $status"
+    }
+    "ARCOD: ${e.describe()}"
+}
+
+/// Calls `op` with one site after the other until one answers.
+pub fn with_qobuz<T: std.Clone>(sites: Vec<str>, op: str -> Result<T, http.ClientError> from {}) -> T fails { Failure } {
+    let last = "no Qobuz site is configured"
+    for site in sites {
+        match op(site) {
+            .Ok(found) => return found.clone()
+            .Err(e) => last = qobuz_problem(e)
+        }
+    }
+    fail Failure { reason: last }
+}
+
+/// The link to a track's sound, from the first site that gives one.
+pub fn qobuz_link(s: Sources, id: str, quality: u64) -> (str, str) needs { Logins, http.Call } fails { Failure } {
+    let last = "no Qobuz site is configured"
+    for site in s.qobuz {
+        for _ in 0..2 {
+            let token = Logins.token(site)
+            if token.is_empty() && !s.account.email.is_empty() {
+                match (try qobuz(site).login(s.account)) {
+                    .Ok(session) => token = text(session.token)
+                    .Err(e) => {
+                        last = "the login failed: ${qobuz_problem(e)}"
+                        break
+                    }
+                }
+                Logins.keep(site, token)
+            }
+            let auth: Option<str> = if token.is_empty() { .None } else { .Some("Bearer $token") }
+            match (try qobuz(site).stream(id, quality, auth)) {
+                .Ok(found) => {
+                    let url = text(found.url)
+                    if !url.is_empty() { return (url, site.clone()) }
+                    last = "ARCOD does not offer this track"
+                    break
+                }
+                .Err(.Response { status: 401, .. }) => {
+                    last = if s.account.email.is_empty() { "ARCOD wants an account: set QOBUZ_DL_EMAIL and QOBUZ_DL_PASSWORD" } else { "ARCOD refused the login" }
+                    // An old token: once more with a new one.
+                    if token.is_empty() { break }
+                    Logins.keep(site, "")
+                }
+                .Err(e) => {
+                    last = qobuz_problem(e)
+                    break
+                }
+            }
+        }
+    }
+    fail Failure { reason: last }
+}
+
+priv fn words_in(v: Option<std.json.Value>) -> str {
+    match v {
+        .Some(.Str { value }) => value.clone()
+        .Some(.Number { .. }) => match v { .Some(n) => n.encode(), .None => "" }
+        .Some(found) => match (try found.get("display")) { .Ok(.Str { value }) => value.clone(), _ => "" }
+        .None => ""
+    }
+}
+
+priv fn picture(i: Option<QbImage>) -> str {
+    let .Some(image) = i else { return "" }
+    for size in [image.large.clone(), image.medium.clone(), image.small.clone()] {
+        let url = text(size)
+        if !url.is_empty() { return url }
+    }
+    ""
+}
+
+priv fn person_id(p: QbPerson) -> str { if p.id == 0 { "0" } else { "$QOBUZ_MARK${p.id}" } }
+
+pub fn QbAlbum.to_album(a: QbAlbum) -> Album {
+    let (artist_id, artist): (str, str) = match a.artist { .Some(p) => (person_id(p), words_in(p.name)), .None => ("0", "") }
+    let day = text(a.release_date_original)
+    if day.is_empty() && a.dates is .Some(d) { day = text(d.original) }
+    Album {
+        id: "$QOBUZ_MARK${words_in(.Some(a.id.clone()))}"
+        title: text(a.title)
+        artist
+        artist_id
+        released: day
+        cover: picture(a.image)
+        copyright: text(a.copyright)
+    }
+}
+
+/// `parent` is the album the track was listed in.
+pub fn QbTrack.to_track(t: QbTrack, parent: Option<Album>) -> Track {
+    let album = match t.album {
+        .Some(a) => a.to_album()
+        .None => parent.clone() ?? Album { id: "", title: "", artist: "" }
+    }
+    let (artist_id, artist): (str, str) = match t.performer {
+        .Some(p) => (person_id(p), words_in(p.name))
+        .None => (album.artist_id.clone(), album.artist.clone())
+    }
+    let title = text(t.title)
+    let version = text(t.version)
+    if !version.is_empty() && !title.contains(version) { title.push(" ($version)") }
+    Track {
+        id: "$QOBUZ_MARK${t.id}"
+        title
+        artist
+        artist_id
+        album: album.title.clone()
+        album_id: album.id.clone()
+        cover: album.cover.clone()
+        track: t.track_number ?? 0
+        disc: std.num.max(t.media_number ?? 1, 1)
+        duration: t.duration ?? 0
+        explicit: t.parental_warning ?? false
+    }
+}
+
+pub fn QbPerson.to_artist(p: QbPerson) -> Artist {
+    Artist { id: person_id(p), name: words_in(p.name), cover: picture(p.image) }
+}

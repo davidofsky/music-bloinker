@@ -1,0 +1,94 @@
+/// The Qobuz source, against shortened copies of what ARCOD answers.
+namespace bloinker
+
+priv const SEARCH: str = r##"{"success":true,"data":{"query":"queen",
+"albums":{"total":1000,"items":[{"image":{"small":"https://static.qobuz.com/s.jpg","large":"https://static.qobuz.com/l.jpg"},"artist":{"image":null,"name":"Queen","id":43821},"title":"Greatest Hits","version":null,"id":"ulyc36js957to","release_date_original":"1981-10-26"}]},
+"tracks":{"items":[{"copyright":"(P) 2011","performer":{"name":"Queen","id":43821},"album":{"image":{"large":"https://static.qobuz.com/o.jpg"},"artist":{"name":"Queen","id":43821},"title":"A Night At The Opera","version":"Remastered 2011","id":"qjfuz8y34vbta"},"title":"Bohemian Rhapsody","version":"Remastered 2011","duration":354,"parental_warning":false,"track_number":11,"id":138731318,"media_number":1}]},
+"artists":{"items":[{"picture":"p","image":{"small":"s","large":"https://static.qobuz.com/q.jpg"},"name":"Queen","id":43821},{"image":null,"name":"Queen Bee","id":5}]}}}"##
+
+priv const ALBUM: str = r##"{"success":true,"data":{"image":{"large":"https://static.qobuz.com/r.jpg","back":null},"artist":{"name":"Fleetwood Mac","id":132127},"title":"Rumours","version":"2001 Remaster","id":"0603497941032","copyright":"(C) 1977","release_date_original":"1977-02-04",
+"tracks":{"offset":0,"items":[{"performer":{"name":"Fleetwood Mac","id":132127},"title":"Dreams","version":null,"duration":257,"track_number":2,"id":19512574,"media_number":1},{"performer":{"name":"Fleetwood Mac","id":132127},"title":"Second Hand News (2001 Remaster)","version":"2001 Remaster","duration":166,"track_number":1,"id":19512573,"media_number":1}]}}}"##
+
+/// Lists of releases write names and dates in another way.
+priv const RELEASES: str = r##"{"success":true,"data":{"has_more":false,"items":[{"id":"abc1","title":"Jazz","artist":{"id":43821,"name":{"display":"Queen"}},"dates":{"original":"1978-11-10"}}]}}"##
+
+priv const TIRED: str = r##"{"success":false,"error":"No healthy Qobuz tokens available"}"##
+
+priv fn only_qobuz(email: str) -> Sources {
+    Sources { qobuz: ["https://q.example"], account: QbAccount { email: email.clone(), password: "p" } }
+}
+
+test "ARCOD's search results become tracks, albums and artists" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/get-music", 200, SEARCH)
+        provide { http.Call.FromClient } {
+            let tracks = find_tracks(only_qobuz(""), "queen")?
+            assert tracks.items.len() == 1 && tracks.problem == ""
+            let t = tracks.items[0].clone()
+            assert t.id == "qobuz-138731318" && t.album_id == "qobuz-qjfuz8y34vbta" && t.artist_id == "qobuz-43821"
+            assert t.title == "Bohemian Rhapsody (Remastered 2011)" && t.album == "A Night At The Opera"
+            assert t.track == 11 && t.disc == 1 && t.duration == 354 && t.cover == "https://static.qobuz.com/o.jpg"
+            assert view(t).contains("data-do=\"PUT /api/queue/tracks/qobuz-138731318?album=qobuz-qjfuz8y34vbta\"")
+            let album = find_albums(only_qobuz(""), "queen")?.items[0].clone()
+            assert album.id == "qobuz-ulyc36js957to" && album.released == "1981-10-26" && album.artist == "Queen"
+            assert [a.name.clone() for a in find_artists(only_qobuz(""), "queen")?.items] == ["Queen", "Queen Bee"]
+        }
+    }
+}
+
+test "an album of ARCOD opens in playing order, and gives single tracks" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/get-album", 200, ALBUM)
+        provide { http.Call.FromClient } {
+            let (album, tracks) = open_album(only_qobuz(""), "qobuz-0603497941032")?
+            assert (album ?? Album { id: "", title: "", artist: "" }).copyright == "(C) 1977"
+            assert [t.title.clone() for t in tracks] == ["Second Hand News (2001 Remaster)", "Dreams"]
+            assert tracks[1].album == "Rumours" && tracks[1].cover == "https://static.qobuz.com/r.jpg"
+            let one = find_track(only_qobuz(""), "qobuz-19512574", "qobuz-0603497941032")?
+            assert one is .Some(_)
+            assert find_track(only_qobuz(""), "qobuz-1", "qobuz-0603497941032")? is .None
+        }
+    }
+}
+
+test "an artist of ARCOD has a picture, songs and releases" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/get-releases", 200, RELEASES)
+        http.ClientStubCtrl.on_get("/api/get-music", 200, SEARCH)
+        provide { http.Call.FromClient } {
+            let w = open_artist(only_qobuz(""), "qobuz-43821")?
+            assert w.artist == .Some(Artist { id: "qobuz-43821", name: "Queen", cover: "https://static.qobuz.com/q.jpg" })
+            assert w.top.len() == 1 && w.albums[0].title == "Jazz" && w.albums[0].released == "1978-11-10"
+        }
+    }
+}
+
+test "one source that fails does not hide the other" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/get-music", 500, TIRED)
+        http.ClientStubCtrl.on_get("/search", 200, r#"{"code":200,"result":{"albums":[{"id":7,"name":"Jazz"}]}}"#)
+        provide { http.Call.FromClient } {
+            let both = only_qobuz("")
+            both.netease = ["https://n.example"]
+            let found = find_albums(both, "jazz")?
+            assert found.items[0].id == "7" && found.problem == "ARCOD says: No healthy Qobuz tokens available"
+            assert (try find_albums(only_qobuz(""), "jazz")) is .Err(_)
+        }
+    }
+}
+
+test "a stream link logs in once, and again when the token is old" {
+    provide { http.Client.Stub(.empty()), Logins.Memory } {
+        http.ClientStubCtrl.on_post("/api/auth/login", 200, r#"{"token":"new"}"#)
+        http.ClientStubCtrl.on_get("/api/player/stream/9", 200, r#"{"url":"https://api.example/play"}"#)
+        http.ClientStubCtrl.on_get("/api/player/stream/8", 401, "{}")
+        provide { http.Call.FromClient } {
+            assert qobuz_link(only_qobuz("ada@example.com"), "9", 27)? == ("https://api.example/play", "https://q.example")
+            assert Logins.token("https://q.example") == "new"
+            assert (try qobuz_link(only_qobuz("ada@example.com"), "8", 27)) == .Err(Failure { reason: "ARCOD refused the login" })
+            assert Logins.token("https://q.example") == ""
+            let .Err(e) = try qobuz_link(only_qobuz(""), "8", 27) else { fail std.NotFound {} }
+            assert e.reason.starts_with("ARCOD wants an account")
+        }
+    }
+}

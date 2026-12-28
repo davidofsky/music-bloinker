@@ -1,0 +1,180 @@
+/// Fetches a track, tags it with ffmpeg and moves it into the library.
+namespace bloinker
+
+/// 1 GiB. A track is held in memory while it downloads.
+priv const MAX_FILE: u64 = 1 << 30
+/// Lossless files are large and the file servers can be slow.
+priv const FILE_TIMEOUT_MS: u64 = 600_000
+priv const SOURCE_RETRY_MS: i64 = 2_000
+priv const FFMPEG_TIMEOUT_NS: u64 = 300_000_000_000
+
+/// Why a track could not be fetched or saved.
+@derive(Eq, Show)
+pub struct Failure { pub reason: str }
+
+/// Calls `op` with one source after the other until one answers.
+pub fn with_sources<T: Reply + std.Clone>(sources: Vec<str>, op: str -> Result<T, http.ClientError> from {}) -> T
+    fails { Failure }
+{
+    let last = "no NetEase source is configured"
+    for source in sources {
+        match op(source) {
+            .Ok(found) => {
+                let code = Reply.code(found)
+                if code == 200 { return found.clone() }
+                last = "NetEase answered code $code"
+            }
+            .Err(e) => last = e.describe()
+        }
+    }
+    fail Failure { reason: last }
+}
+
+/// The track's files, asking again after a pause when no source answers.
+priv fn find_files(id: u64, settings: Settings) -> NcmFiles needs { http.Call, std.tasks.Tasks } fails { Failure } {
+    let sources = source_list(settings.netease_sources)
+    let round: u64 = 1
+    loop {
+        match (try with_sources(sources) { source => try netease(source).files(id, LOSSLESS) }) {
+            .Ok(found) => return found.clone()
+            .Err(e) => if round >= settings.download_max_retries { fail e.clone() }
+        }
+        std.tasks.sleep(std.time.millis(SOURCE_RETRY_MS)) catch {
+            std.tasks.Cancelled {} => fail Failure { reason: "stopped" }
+        }
+        round += 1
+    }
+}
+
+priv fn fetch(url: str) -> Vec<u8> needs { http.Call } fails { Failure } { fetch_for(url, "")? }
+
+/// `site` is the page the link belongs to, for servers that ask. Empty for none.
+priv fn fetch_for(url: str, site: str) -> Vec<u8> needs { http.Call } fails { Failure } {
+    let req = http.ClientRequest.get(url).with_max_response_bytes(MAX_FILE).with_timeout(http.ClientTimeout { total_ms: FILE_TIMEOUT_MS })
+    if !site.is_empty() {
+        req = try { req.with_header("Origin", site)?.with_header("Referer", "$site/")? } catch {
+            _ => fail Failure { reason: "the address $site is not valid" }
+        }
+    }
+    let reply = try { http.Call.execute(req)?.filter_status_ok()? } catch {
+        // The URL is signed, so it stays out of the message.
+        http.ClientError.Response { status, .. } => fail Failure { reason: "the audio server answered $status" }
+        _ => fail Failure { reason: "the audio server could not be reached" }
+    }
+    reply.body.clone()
+}
+
+/// The whole lossless file, asking again after a pause when a source does not answer.
+priv fn lossless_audio(t: Track, settings: Settings) -> Vec<u8> needs { Logins, http.Call, std.tasks.Tasks } fails { Failure } {
+    let audio: Vec<u8> = []
+    if qobuz_id(t.id) is .Some(own) {
+        let sources = sources_of(settings)
+        let round: u64 = 1
+        loop {
+            match (try qobuz_file(sources, own, settings.qobuz_dl_quality)) {
+                .Ok(found) => { audio = found.clone(); break }
+                .Err(e) => if round >= settings.download_max_retries { fail e.clone() }
+            }
+            std.tasks.sleep(std.time.millis(SOURCE_RETRY_MS)) catch {
+                std.tasks.Cancelled {} => fail Failure { reason: "stopped" }
+            }
+            round += 1
+        }
+    } else {
+        audio = fetch(lossless_url(find_files(netease_id(t.id)?, settings)?)?)?
+    }
+    // Every FLAC file starts with these letters.
+    if audio.len() < 4 || audio[0] != 'f' || audio[1] != 'L' || audio[2] != 'a' || audio[3] != 'C' {
+        fail Failure { reason: "the source did not send a lossless file" }
+    }
+    audio
+}
+
+priv fn qobuz_file(s: Sources, id: str, quality: u64) -> Vec<u8> needs { Logins, http.Call } fails { Failure } {
+    let (url, site) = qobuz_link(s, id, quality)?
+    fetch_for(url, site)?
+}
+
+/// The album's details and genres. Without them a track is still worth saving.
+pub fn album_info(t: Track, settings: Settings, genres_from: str) -> AlbumInfo needs { Log, http.Call, std.sys.Stdio, std.tasks.Tasks } {
+    let plain = Album { id: t.album_id.clone(), title: t.album.clone(), artist: t.artist.clone() }
+    let album = match (try open_album(sources_of(settings), t.album_id)) {
+        .Ok((.Some(found), _)) => found.clone()
+        _ => plain
+    }
+    if album.artist.is_empty() { album.artist = t.artist.clone() }
+    let genres = genres_of(album, genres_from)
+    AlbumInfo { album, genres }
+}
+
+priv fn genres_of(album: Album, genres_from: str) -> Vec<str> needs { Log, http.Call, std.sys.Stdio, std.tasks.Tasks } {
+    match (try find_genres(genres_from, album)) {
+        .Ok(found) => found.clone()
+        .Err(e) => {
+            log("No genres for ${album.title}: ${e.describe()}")
+            []
+        }
+    }
+}
+
+/// Saves `t` and returns its path. A track that is already there is left alone, unless the
+/// settings say to replace it.
+pub fn save_track(t: Track, info: AlbumInfo, settings: Settings) -> str
+    needs { Logins, http.Call, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure, std.sys.IoError }
+{
+    let done = std.path.join(settings.music_directory, "${track_path(t, info)}.flac")
+    if std.sys.Fs.exists(done)? && !settings.clean_existing_downloads { return done }
+    let audio = lossless_audio(t, settings)?
+
+    let work = std.path.join(settings.music_directory, ".bloinker-${t.id}")
+    std.sys.Fs.make_dir_all(work)?
+    defer std.sys.Fs.remove_tree(work) ?? ()
+    let raw = std.path.join(work, "audio")
+    std.sys.Fs.write(raw, audio)?
+    let cover = ""
+    if !t.cover.is_empty() && (try fetch(t.cover)) is .Ok(image) {
+        cover = std.path.join(work, "cover.jpg")
+        std.sys.Fs.write(cover, image)?
+    }
+    let tagged = std.path.join(work, "tagged.flac")
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ffmpeg_args(Encode { audio: raw, output: tagged.clone(), cover }, audio_tags(t, info))
+    cmd.timeout_ns = FFMPEG_TIMEOUT_NS
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail Failure { reason: "ffmpeg failed: ${output.stderr.trim()}" }
+        std.sys.IoError { .. } => fail Failure { reason: "ffmpeg could not be started; is it installed?" }
+    }
+    // Same file system, so the library never shows a half-written file.
+    let dir = std.path.parent(done) catch { _ => fail Failure { reason: "bad path $done" } }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.rename(tagged, done)?
+    if settings.clean_existing_downloads {
+        for old in older_files(dir, std.path.file_name(done) ?? "") { std.sys.Fs.remove(std.path.join(dir, old))? }
+    }
+    done
+}
+
+/// Works through the queue until its scope is cancelled.
+pub fn run_downloads(settings: Settings, genres_from: str)
+    needs { Queue, Log, Logins, http.Call, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    // Tracks of one album come in a row, so remembering the last album saves most lookups.
+    let known: Option<AlbumInfo> = .None
+    loop {
+        let .Some(job) = Queue.take() else {
+            std.tasks.sleep(std.time.millis(300)) catch { std.tasks.Cancelled {} => return }
+            continue
+        }
+        let info = match known {
+            .Some(k) if k.album.id == job.track.album_id => k.clone()
+            _ => album_info(job.track, settings, genres_from)
+        }
+        known = .Some(info.clone())
+        let (state, note): (JobState, str) = try { (.Done, save_track(job.track, info, settings)?) } catch {
+            Failure { reason } => (.Failed, reason)
+            std.sys.IoError { path, .. } => (.Failed, "could not read or write $path")
+        }
+        log("${job.track.artist} - ${job.track.title}: $note")
+        Queue.finish(job.id, state, note)
+    }
+}

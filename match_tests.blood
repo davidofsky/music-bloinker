@@ -1,0 +1,117 @@
+namespace bloinker
+
+priv fn hit(id: u64, title: str, artist: str, album: str, seconds: u64) -> Track {
+    Track { id: "$id", title: title.clone(), artist: artist.clone(), album: album.clone(), duration: seconds }
+}
+
+priv fn found_id(results: Vec<Track>, w: Wanted) -> u64 { if best_match(results, w) is .Some(t) { std.num.parse_u64(t.id) ?? 0 } else { 0 } }
+
+test "titles are compared without edition, accents and punctuation" {
+    assert norm_title("Halo (Remastered 2011) - Radio Edit") == "halo"
+    assert norm_title("Déjà Vu!") == "deja vu" && norm_title("Rock & Roll") == "rock and roll"
+    assert norm_title("Halo (Live)") != "halo" && norm_title("Halo - Live") != "halo"
+    assert norm_title("夜曲") == "夜曲" && norm_title("???") == "???"
+    assert norm_artist("The Beatles") == "beatles" && norm_artist("Röyksopp feat. Susanne") == "royksopp"
+}
+
+test "the best match has the right artist, version and album" {
+    let results: Vec<Track> = [
+        hit(1, "Halo", "Someone Else", "I Am", 200), hit(2, "Halo (Live)", "Beyoncé", "I Am", 260)
+        hit(3, "Halo", "Beyoncé", "Hits", 200), hit(4, "Halo", "Beyonce", "I Am… (Deluxe)", 261)
+    ]
+    let w = Wanted { title: "Halo", artists: ["Beyoncé"] }
+    assert found_id(results, w) == 3
+    w.album = "I Am..."
+    w.seconds = 260
+    assert found_id(results, w) == 4
+    w.title = "Halo - Live"
+    assert found_id(results, w) == 2
+    w.artists = ["Nobody"]
+    assert best_match(results, w) is .None
+    assert search_words(Wanted { title: "Halo (feat. X)", artists: ["Ada", "Bo"] }) == "Ada Halo"
+}
+
+test "matching never fails on odd text" (seed: u64, mut random: std.Tape) {
+    let text = random.utf8(40)
+    assert norm_title(text) == norm_title(text) && norm_artist(text) == norm_artist(text)
+    let t = hit(1, "a $text", "b", "", 0)
+    assert best_match([t], Wanted { title: "a $text", artists: ["b"] }) is .Some(_)
+}
+
+test "a playlist from Exportify becomes songs" {
+    let head = "\u{feff}Track URI,Track Name,Artist URIs,Artist Name(s),Album URI,Album Name,a,b,c,d,e,f,Duration\n"
+    let song = "spotify:track:1,Halo,x,\"Ada,Bo\",y,\"I Am\",,,,,,,261000\n"
+    let got = read_playlist("$head$song$song${"spotify:episode:2,Talk,x,Ada,y,z\n"}")?
+    assert got == [Wanted { title: "Halo", artists: ["Ada", "Bo"], album: "I Am", seconds: 261 }]
+    assert (try read_playlist("nope")) is .Err(_) && (try read_playlist("spotify:album:1,A,b,c")) is .Err(_)
+}
+
+test "hunts take turns and only failed songs are searched again" {
+    provide { Hunts.Memory } {
+        let a = Hunts.import([Wanted { title: "1", artists: [] }, Wanted { title: "2", artists: [] }])
+        let b = Hunts.discover("Rob")
+        assert Hunts.discover("rob") == b
+        assert Hunts.next() is .Some(.Search { at: 0, .. })
+        assert Hunts.next() is .Some(.Prepare { .. })
+        Hunts.prepared(b, Feed { tracks: [], artists: [] }, "")
+        Hunts.answer(a, 0, .Failed, .None)
+        Hunts.answer(a, 1, .Missing, .None)
+        assert Hunts.next() is .None
+        assert Hunts.again(a) && Hunts.next() is .Some(.Search { at: 0, .. })
+        assert !Hunts.again(99) && Hunts.get(99) is .None
+    }
+}
+
+test "refresh only adds what is missing" {
+    let has = read_probe(r#"{"streams":[{"codec_type":"audio"},{"codec_type":"video"}],"format":{"tags":{"TITLE":"Mine","ALBUMARTIST":"Ada"}}}"#)?
+    assert has.has_cover
+    let wanted: Vec<Tag> = [Tag { key: "title", value: "Theirs" }, Tag { key: "album_artist", value: "x" }, Tag { key: "genre", value: "pop" }]
+    assert missing_tags(has, wanted) == [Tag { key: "genre", value: "pop" }]
+}
+
+test "the library knows its files, and which ones a new file replaces" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/Ada/I Am")?
+        for name in ["01.02 - Halo.mp3", "01.02 - Halo.flac", "01.03 - Ego.flac", "cover.jpg"] { std.sys.Fs.write("/m/Ada/I Am/$name", [1])? }
+        let t = hit(1, "Halo", "Ada", "I Am", 1)
+        t.disc = 1
+        t.track = 2
+        let other = t.clone()
+        other.track = 4
+        let marked = mark_tracks("/m", "", [t, other])
+        assert marked[0].owned && !marked[1].owned
+        assert mark_albums("/m", [Album { id: "1", title: "I Am", artist: "Ada" }])[0].owned
+        assert older_files("/m/Ada/I Am", "01.02 - Halo.flac") == ["01.02 - Halo.mp3"]
+    }
+}
+
+test "suggestions leave out what is known and give each artist two songs at most" {
+    provide { Log.Memory, std.sys.Stdio.Null, http.Client.Stub(.empty()) } {
+        let ctrl = "/1/stats/user/ada/"
+        http.ClientStubCtrl.on_get("${ctrl}recordings", 200, r#"{"payload":{"recordings":[{"artist_name":"A","track_name":"One","recording_mbid":"m1","listen_count":9}]}}"#)
+        http.ClientStubCtrl.on_get("${ctrl}artists", 200, r#"{"payload":{"artists":[{"artist_name":"The A","artist_mbid":"a1","listen_count":9}]}}"#)
+        http.ClientStubCtrl.on_get("/1/user/ada/listens", 200, r#"{"payload":{"listens":[{"track_metadata":{"artist_name":"Z","track_name":"Heard","mbid_mapping":null}}]}}"#)
+        http.ClientStubCtrl.on_get("/1/stats/user/bob/recordings", 404, r#"{"code":404}"#)
+        http.ClientStubCtrl.on_post("/similar-recordings/json", 200, r#"[
+            {"recording_name":"One (Remastered)","artist_credit_name":"A","score":50,"reference_mbid":"m1"},
+            {"recording_name":"Heard","artist_credit_name":"Z","score":49,"reference_mbid":"m1"},
+            {"recording_name":"Third","artist_credit_name":"B","score":10,"reference_mbid":"m1"},
+            {"recording_name":"First","artist_credit_name":"B","score":30,"reference_mbid":"m1"},
+            {"recording_name":"Second","artist_credit_name":"B","score":20,"reference_mbid":"m1"},
+            {"recording_name":"Lost","artist_credit_name":"C","score":40,"reference_mbid":null}]"#)
+        http.ClientStubCtrl.on_post("/similar-artists/json", 200, r#"[
+            {"name":"A","score":9,"reference_mbid":"a1"},{"name":"D & E","score":5,"reference_mbid":"a1"},{"name":null,"score":5,"reference_mbid":null}]"#)
+        provide { http.Call.FromClient } {
+            let from = Outside { listenbrainz: "https://lb.example", labs: "https://labs.example" }
+            let feed = build_feed("ada", from)?
+            assert [t.title.clone() for t in feed.tracks] == ["First", "Second"]
+            assert feed.tracks[0].reason == "Because of A – One"
+            assert feed.artists == [Suggestion { name: "D & E", because: "Like The A" }]
+            assert view(feed.artists[0]).contains("href=\"/?q=D%20%26%20E&amp;kind=artists\"")
+            match (try build_feed("bob", from)) {
+                .Err(e) => assert e.reason == "ListenBrainz has no user called bob"
+                .Ok(_) => assert false
+            }
+        }
+    }
+}

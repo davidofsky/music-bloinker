@@ -1,0 +1,34 @@
+/// `@derive(bloinker.EnvNames)`: pairs every field with its environment variable,
+/// `music_directory` with `MUSIC_DIRECTORY`, so a new setting is one new field and nothing else.
+namespace bloinker
+
+@deriver(bloinker.derive_env_names)
+pub trait EnvNames {
+    /// `(field, VARIABLE)` in declaration order.
+    fn env_names() -> Vec<(str, str)>
+}
+
+pub fn screaming(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+@budget(max_steps: 500000)
+pub fn derive_env_names(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "bloinker.EnvNames needs a struct" }
+    }
+    let b = std.meta.builder(s)
+    let items: Vec<std.meta.Expr> = []
+    for f in fields {
+        let field = std.meta.str_lit(mut b, f.name)
+        let variable = std.meta.str_lit(mut b, screaming(f.name))
+        items.push(quote { ($field, $variable) })
+    }
+    let body = quote { [..$items] }
+    std.meta.emit_one(b, "env_names", .Default, body)
+}

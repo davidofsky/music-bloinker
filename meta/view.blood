@@ -1,0 +1,306 @@
+/// `@derive(bloinker.View)`: writes the HTML of a struct at compile time.
+///
+/// Every field becomes an element, in declaration order. `role` picks the kind of element and so
+/// which types fit: a cover must be text, a clock must be a number. Links and actions are templates
+/// such as `"/albums/{album_id}"`, checked against the fields like `bloinker.Template`.
+/// All fixed HTML is joined by the compiler; only the values are written at run time, escaped.
+namespace bloinker
+
+/// Options above the struct (`tag`, `class`, `action`, `button`, `play`) and on its fields (the others).
+pub struct ViewAttrs {
+    /// The element around the fields.
+    pub tag: str = "article"
+    /// Defaults to nothing on the struct and to the field's name on a field.
+    pub class: str = ""
+    /// What the button does: `"PUT /api/things/{id}"`. `"GET /path"` submits the form around it.
+    pub action: str = ""
+    pub button: str = ""
+    /// Where the play button gets its sound: `"/preview/{id}"`.
+    pub play: str = ""
+    /// `text`, `cover`, `clock`, `flag`, `barcode`, `view`, `input`, `choice` or `skip`.
+    pub role: str = "text"
+    /// Makes a `text` or `cover` field a link.
+    pub link: str = ""
+    /// The words on a `flag`, or the accessible name of an `input` or `choice`.
+    pub label: str = ""
+}
+
+priv const ROLES: str = "text, cover, clock, flag, barcode, view, input, choice, skip"
+
+@deriver(bloinker.derive_view, attrs: bloinker.ViewAttrs, uses: [
+    bloinker.push_literal, bloinker.view_text, bloinker.view_url, bloinker.view_cover, bloinker.view_clock, bloinker.view_flag
+    bloinker.view_barcode, bloinker.view_fields, bloinker.view_input, bloinker.view_choice
+])
+pub trait View {
+    fn view_into(v: Self, mut out: str)
+    /// Without the element around it and the button, for a view inside another view.
+    fn fields_into(v: Self, mut out: str)
+}
+
+pub fn view<T: View>(v: T) -> str {
+    let out = ""
+    View.view_into(v, mut out)
+    out
+}
+
+/// Appends `text` so that it is safe between tags and inside a quoted attribute.
+pub fn push_escaped(mut out: str, text: str) {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let safe = match text.byte(i) {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#39;"
+            _ => continue
+        }
+        out.push(text[start..i])
+        out.push(safe)
+        start = i + 1
+    }
+    out.push(text[start..])
+}
+
+/// How a value reads as text. Implementations escape what comes from outside.
+pub trait Html { fn html(v: Self, mut out: str) }
+impl Html for str { fn html(v: Self, mut out: str) { push_escaped(mut out, v) } }
+/// Zero means "unknown".
+impl Html for u64 { fn html(v: Self, mut out: str) { if v > 0 { out.push("$v") } } }
+
+/// One part of a link.
+pub trait UrlPart { fn url_part(v: Self, mut out: str) }
+impl UrlPart for u64 { fn url_part(v: Self, mut out: str) { out.push("$v") } }
+impl UrlPart for str { fn url_part(v: Self, mut out: str) { std.enc.push_percent(mut out, v, .Component) } }
+
+/// The options of a `choice` field.
+pub trait Choice {
+    fn options() -> Vec<str>
+    fn chosen(v: Self) -> str
+}
+
+// The functions below are called by derived code.
+
+pub fn view_text<T: Html>(mut out: str, v: T) { Html.html(v, mut out) }
+pub fn view_url<T: UrlPart>(mut out: str, v: T) { UrlPart.url_part(v, mut out) }
+pub fn view_fields<T: View>(mut out: str, v: T) { View.fields_into(v, mut out) }
+
+pub fn view_cover(mut out: str, url: str) {
+    if url.is_empty() {
+        out.push("<span class=\"cover\"></span>")
+        return
+    }
+    out.push("<img class=\"cover\" alt=\"\" loading=\"lazy\" src=\"")
+    push_escaped(mut out, url)
+    out.push("\">")
+}
+
+/// Seconds as `4:07`.
+pub fn view_clock(mut out: str, seconds: u64) {
+    let rest = seconds % 60
+    let zero = if rest < 10 { "0" } else { "" }
+    out.push("${seconds / 60}:$zero$rest")
+}
+
+pub fn view_flag(mut out: str, name: str, label: str, on: bool) {
+    if !on { return }
+    out.push("<span class=\"flag ")
+    push_escaped(mut out, name)
+    out.push("\">")
+    push_escaped(mut out, label)
+    out.push("</span>")
+}
+
+/// The bits of `id` as wide and narrow bars. Decoration, not a scannable code.
+pub fn view_barcode(mut out: str, id: str) {
+    let bars = ""
+    let x: u64 = 0
+    let rest: u64 = std.num.parse_u64(id) ?? 0
+    if rest == 0 { for i in 0..id.len() { rest = (rest * 31 + id.byte(i).to_u64()) % (1 << 32) } }
+    for _ in 0..32 {
+        let width: u64 = if rest % 2 == 1 { 3 } else { 1 }
+        bars.push("M$x 0h${width}v10h-${width}z")
+        x += width + 2
+        rest /= 2
+    }
+    out.push("<svg class=\"barcode\" aria-hidden=\"true\" preserveAspectRatio=\"none\" viewBox=\"0 0 $x 10\"><path d=\"$bars\"/></svg>")
+}
+
+pub fn view_input(mut out: str, name: str, label: str, v: str) {
+    out.push("<input type=\"search\" required name=\"")
+    push_escaped(mut out, name)
+    out.push("\" aria-label=\"")
+    push_escaped(mut out, label)
+    out.push("\" placeholder=\"")
+    push_escaped(mut out, label)
+    out.push("\" value=\"")
+    push_escaped(mut out, v)
+    out.push("\">")
+}
+
+pub fn view_choice<T: Choice>(mut out: str, name: str, label: str, v: T) {
+    out.push("<fieldset aria-label=\"")
+    push_escaped(mut out, label)
+    out.push("\">")
+    let chosen = Choice.chosen(v)
+    for option in Choice.options<T>() {
+        out.push("<label><input type=\"radio\" name=\"")
+        push_escaped(mut out, name)
+        out.push("\" value=\"")
+        push_escaped(mut out, option)
+        out.push(if option == chosen { "\" checked><span>" } else { "\"><span>" })
+        push_escaped(mut out, option)
+        out.push("</span></label>")
+    }
+    out.push("</fieldset>")
+}
+
+/// Fixed HTML that has not been written yet, so that neighbours become one piece.
+priv fn flush(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, mut fixed: str, push: std.meta.Def, out: std.meta.Expr) {
+    if fixed.is_empty() { return }
+    let lit = std.meta.str_lit(mut b, fixed)
+    steps.push(std.meta.Step.Do { expr: quote { $push(mut $out, $lit) } })
+    fixed = ""
+}
+
+/// Adds a link or action template: fixed text joins `fixed`, placeholders become `view_url` calls.
+priv fn add_url(
+    s: std.meta.Schema, mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, mut fixed: str, text: str
+    fields: Vec<std.meta.Field>, at: str, value: std.meta.Expr, out: std.meta.Expr
+) fails { std.meta.Refused } {
+    let push = std.meta.declared_use(s, "bloinker.push_literal")?
+    let url = std.meta.declared_use(s, "bloinker.view_url")?
+    let pieces = parse_template(text) catch {
+        BadTemplate { reason } => fail std.meta.Refused { field: at.clone(), reason: "bad link: $reason" }
+    }
+    for piece in pieces {
+        match piece {
+            .Text(t) => push_escaped(mut fixed, t)
+            .Field(name) => {
+                let known = for f in fields { if f.name == name { break true } } else { false }
+                if !known {
+                    let names: Vec<str> = [f.name.clone() for f in fields]
+                    let list = std.text.join(names, ", ")
+                    fail std.meta.Refused { field: at.clone(), reason: "link placeholder `$name` is not a field; fields: $list" }
+                }
+                flush(mut b, mut steps, mut fixed, push, out)
+                steps.push(std.meta.Step.Do { expr: quote { $url(mut $out, $value.$name) } })
+            }
+        }
+    }
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_view(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "bloinker.View needs a struct" }
+    }
+    let push = std.meta.declared_use(s, "bloinker.push_literal")?
+    let text = std.meta.declared_use(s, "bloinker.view_text")?
+    let cover = std.meta.declared_use(s, "bloinker.view_cover")?
+    let clock = std.meta.declared_use(s, "bloinker.view_clock")?
+    let flag = std.meta.declared_use(s, "bloinker.view_flag")?
+    let barcode = std.meta.declared_use(s, "bloinker.view_barcode")?
+    let nested = std.meta.declared_use(s, "bloinker.view_fields")?
+    let input = std.meta.declared_use(s, "bloinker.view_input")?
+    let choice = std.meta.declared_use(s, "bloinker.view_choice")?
+    let b = std.meta.builder(s)
+    let value = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+
+    let steps: Vec<std.meta.Step> = []
+    let fixed = ""
+    for f in fields {
+        let name = f.name
+        let role = std.meta.attr_str(f.attrs, "role", "text")?
+        let label = std.meta.attr_str(f.attrs, "label", "")?
+        let link = std.meta.attr_str(f.attrs, "link", "")?
+        let class = std.meta.attr_str(f.attrs, "class", name)?
+        if label.is_empty() && (role == "flag" || role == "input" || role == "choice") {
+            fail std.meta.Refused { field: name.clone(), reason: "role `$role` needs a label" }
+        }
+        if !link.is_empty() && role != "text" && role != "cover" {
+            fail std.meta.Refused { field: name.clone(), reason: "only a `text` or `cover` field can be a link" }
+        }
+        if role == "skip" { continue }
+        if role == "text" || role == "clock" {
+            let element = if link.is_empty() { "span" } else { "a" }
+            fixed.push("<$element class=\"")
+            push_escaped(mut fixed, class)
+            if !link.is_empty() {
+                fixed.push("\" href=\"")
+                add_url(s, mut b, mut steps, mut fixed, link, fields, name, value, out)?
+            }
+            fixed.push("\">")
+            flush(mut b, mut steps, mut fixed, push, out)
+            let write = if role == "text" { text } else { clock }
+            steps.push(std.meta.Step.Do { expr: quote { $write(mut $out, $value.$name) } })
+            fixed.push("</$element>")
+            continue
+        }
+        if !link.is_empty() {
+            // The words next to a cover link to the same place, so keyboards and screen readers skip this one.
+            fixed.push("<a class=\"open\" tabindex=\"-1\" aria-hidden=\"true\" href=\"")
+            add_url(s, mut b, mut steps, mut fixed, link, fields, name, value, out)?
+            fixed.push("\">")
+        }
+        flush(mut b, mut steps, mut fixed, push, out)
+        let key = std.meta.str_lit(mut b, name)
+        let words = std.meta.str_lit(mut b, label)
+        let call = match role {
+            "cover" => quote { $cover(mut $out, $value.$name) }
+            "flag" => quote { $flag(mut $out, $key, $words, $value.$name) }
+            "barcode" => quote { $barcode(mut $out, $value.$name) }
+            "view" => quote { $nested(mut $out, $value.$name) }
+            "input" => quote { $input(mut $out, $key, $words, $value.$name) }
+            "choice" => quote { $choice(mut $out, $key, $words, $value.$name) }
+            _ => fail std.meta.Refused { field: name.clone(), reason: "unknown role `$role`; roles: $ROLES" }
+        }
+        steps.push(std.meta.Step.Do { expr: call })
+        if !link.is_empty() { fixed.push("</a>") }
+    }
+    flush(mut b, mut steps, mut fixed, push, out)
+    let fields_done = quote { () }
+    let fields_body = std.meta.seq(mut b, steps, fields_done)
+
+    let attrs = std.meta.def_attrs(s, s.target)
+    let tag = std.meta.attr_str(attrs, "tag", "article")?
+    let class = std.meta.attr_str(attrs, "class", "")?
+    let action = std.meta.attr_str(attrs, "action", "")?
+    let button = std.meta.attr_str(attrs, "button", "")?
+    if action.is_empty() != button.is_empty() {
+        fail std.meta.Refused { field: "", reason: "`action` and `button` go together" }
+    }
+    let play = std.meta.attr_str(attrs, "play", "")?
+    let whole: Vec<std.meta.Step> = []
+    fixed.push("<$tag class=\"")
+    push_escaped(mut fixed, class)
+    fixed.push("\">")
+    flush(mut b, mut whole, mut fixed, push, out)
+    whole.push(std.meta.Step.Do { expr: quote { $nested(mut $out, $value) } })
+    if !play.is_empty() {
+        fixed.push("<button type=\"button\" class=\"play\" aria-label=\"Play\" data-play=\"")
+        add_url(s, mut b, mut whole, mut fixed, play, fields, "", value, out)?
+        fixed.push("\"></button>")
+    }
+    if !action.is_empty() {
+        if action.starts_with("GET ") {
+            fixed.push("<button formaction=\"")
+            add_url(s, mut b, mut whole, mut fixed, action[4..], fields, "", value, out)?
+        } else {
+            fixed.push("<button type=\"button\" data-do=\"")
+            add_url(s, mut b, mut whole, mut fixed, action, fields, "", value, out)?
+        }
+        fixed.push("\">")
+        push_escaped(mut fixed, button)
+        fixed.push("</button>")
+    }
+    fixed.push("</$tag>")
+    flush(mut b, mut whole, mut fixed, push, out)
+    let whole_done = quote { () }
+    let whole_body = std.meta.seq(mut b, whole, whole_done)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "view_into", overflow: .Default, body: whole_body }
+        std.meta.ImplFn { name: "fields_into", overflow: .Default, body: fields_body }
+    ])
+}

@@ -1,0 +1,52 @@
+/// Settings from `.env` and the environment.
+namespace bloinker
+
+@derive(config.Config, EnvNames)
+pub struct Settings {
+    /// Comma-separated NeteaseCloudMusicApi base URLs.
+    pub netease_sources: str = ""
+    pub music_directory: str = "./music"
+    pub port: u16 = 8080
+    /// Rounds over all sources before a request is given up.
+    pub download_max_retries: u64 = 3
+    /// Downloads tracks that are there already and replaces the old file, also one of another type.
+    pub clean_existing_downloads: bool = false
+    /// Allows `http://` and private addresses, for an API on your own network.
+    pub allow_private_sources: bool = false
+    /// Comma-separated base URLs of Qobuz-DL sites, such as ARCOD.
+    pub qobuz_dl_sources: str = ""
+    /// The account on that site. Without one, only searching and browsing are sure to work.
+    pub qobuz_dl_email: str = ""
+    pub qobuz_dl_password: str = ""
+    /// 27 is up to 24 bits and 192 kHz, 7 up to 96 kHz, 6 is CD quality.
+    pub qobuz_dl_quality: u64 = 27
+    /// The login. Without any of these there is none.
+    pub auth_url: str = ""
+    pub auth_secret: str = ""
+    pub auth_oidc_issuer: str = ""
+    pub auth_oidc_client_id: str = ""
+    pub auth_oidc_client_secret: str = ""
+}
+
+/// Real environment variables win over `.env`; empty values count as unset.
+pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    let file = config.load_dotenv_file(".env", true)?
+    let found: Vec<(str, str)> = []
+    for pair in EnvNames.env_names<Settings>() {
+        let (field, variable) = pair
+        let from_file: str = file.get<str>(variable)? ?? ""
+        let value = std.sys.Env.var(variable) ?? from_file
+        if !value.is_empty() { found.push((field.clone(), value)) }
+    }
+    config.Loader.new().with_override_pairs(found).decode<Settings>()?
+}
+
+pub fn source_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let url = part.trim()
+        while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+        if !url.is_empty() { out.push(url) }
+    }
+    out
+}

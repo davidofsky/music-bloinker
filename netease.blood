@@ -1,0 +1,232 @@
+/// The upstream NeteaseCloudMusicApi. `Netease` only declares its routes: `@derive(http.Api)` writes
+/// the client (`Netease.Http.Client`) and, for the tests, a server that a fake `Netease` layer answers.
+namespace bloinker
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NcmArtist {
+    pub id: u64 = 0
+    pub name: Option<str>
+    pub pic_url: Option<str> = .None
+    /// A square picture, for artists without the other one.
+    @std.Json(rename: "img1v1Url") pub square_url: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NcmAlbum {
+    pub id: u64
+    pub name: Option<str>
+    pub pic_url: Option<str>
+    /// Milliseconds since 1970, at midnight in China.
+    pub publish_time: Option<i64>
+    /// The label.
+    pub company: Option<str>
+    pub artist: Option<NcmArtist>
+    pub artists: Option<Vec<NcmArtist>>
+    /// `Single`, `EP`, or a Chinese word for the kinds of album.
+    @std.Json(rename: "type") pub kind: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct NcmSong {
+    pub id: u64
+    pub name: Option<str>
+    @std.Json(rename: "ar") pub artists: Option<Vec<NcmArtist>>
+    @std.Json(rename: "al") pub album: Option<NcmAlbum>
+    /// Milliseconds.
+    @std.Json(rename: "dt") pub duration: Option<u64>
+    @std.Json(rename: "no") pub number: Option<u64>
+    @std.Json(rename: "cd") pub disc: Option<str>
+    /// Bit flags.
+    pub mark: Option<u64>
+}
+
+@derive(Copy, std.Json)
+pub struct NcmHit { pub id: u64 }
+
+@derive(std.Json)
+pub struct NcmFound {
+    pub songs: Option<Vec<NcmHit>>
+    pub albums: Option<Vec<NcmAlbum>>
+    pub artists: Option<Vec<NcmArtist>> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NcmFile {
+    pub url: Option<str>
+    @std.Json(rename: "type") pub kind: Option<str>
+    /// Set when the file is only a short clip.
+    pub free_trial_info: Option<std.json.Value>
+}
+
+@derive(std.Json)
+pub struct NcmSearch { pub code: i64, pub result: Option<NcmFound> }
+@derive(std.Json)
+pub struct NcmSongs { pub code: i64, pub songs: Option<Vec<NcmSong>> }
+@derive(std.Json)
+pub struct NcmAlbumPage { pub code: i64, pub songs: Option<Vec<NcmSong>>, pub album: Option<NcmAlbum> }
+@derive(std.Json)
+pub struct NcmFiles { pub code: i64, pub data: Option<Vec<NcmFile>> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NcmArtistPage { pub code: i64, pub artist: Option<NcmArtist>, pub hot_songs: Option<Vec<NcmSong>> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NcmReleases { pub code: i64, pub hot_albums: Option<Vec<NcmAlbum>>, pub more: Option<bool> }
+
+/// Errors arrive as HTTP 200 with another `code` in the body.
+pub trait Reply { fn code(r: Self) -> i64 }
+impl Reply for NcmSearch { fn code(r: Self) -> i64 { r.code } }
+impl Reply for NcmSongs { fn code(r: Self) -> i64 { r.code } }
+impl Reply for NcmAlbumPage { fn code(r: Self) -> i64 { r.code } }
+impl Reply for NcmArtistPage { fn code(r: Self) -> i64 { r.code } }
+impl Reply for NcmReleases { fn code(r: Self) -> i64 { r.code } }
+impl Reply for NcmFiles { fn code(r: Self) -> i64 { r.code } }
+
+pub const FIND_SONGS: u64 = 1
+pub const FIND_ALBUMS: u64 = 10
+pub const FIND_ARTISTS: u64 = 100
+pub const FIND_LIMIT: u64 = 30
+/// Asks for the best quality there is.
+pub const LOSSLESS: u64 = 999_000
+
+/// Good enough to listen, small enough to start at once.
+pub const PREVIEW: u64 = 320_000
+
+priv const EXPLICIT_MARK: u64 = 1 << 20
+priv const CHINA_OFFSET_MS: i64 = 8 * 3600 * 1000
+/// 9999-12-31, so a broken timestamp cannot give a longer year.
+priv const LAST_DAY: i64 = 2_932_896
+priv const DAY_MS: i64 = 24 * 3600 * 1000
+
+@derive(http.Api)
+pub service Netease {
+    @http.get(path: "/search")
+    @http.query_params(keywords, kind: "type", limit)
+    fn search(keywords: str, kind: u64, limit: u64) -> NcmSearch
+
+    /// `ids` is comma-separated.
+    @http.get(path: "/song/detail")
+    @http.query_params(ids)
+    fn songs(ids: str) -> NcmSongs
+
+    @http.get(path: "/album")
+    @http.query_params(id)
+    fn album(id: u64) -> NcmAlbumPage
+
+    /// The artist and their most played songs.
+    @http.get(path: "/artists")
+    @http.query_params(id)
+    fn artist(id: u64) -> NcmArtistPage
+
+    /// Newest first.
+    @http.get(path: "/artist/album")
+    @http.query_params(id, limit, offset)
+    fn releases(id: u64, limit: u64, offset: u64) -> NcmReleases
+
+    @http.get(path: "/song/url")
+    @http.query_params(id, bitrate: "br")
+    fn files(id: u64, bitrate: u64) -> NcmFiles
+}
+
+pub fn netease(source: str) -> Netease.Http.Client { Netease.Http.Client { base: source.clone() } }
+
+/// NetEase hands out `http://` links to file servers that also answer over TLS.
+pub fn secure(url: str) -> str {
+    if url.starts_with("http://") && url.contains(".music.126.net/") { "https://${url[7..]}" } else { url.clone() }
+}
+
+/// The link to a file that can be played whole.
+pub fn playable_url(files: NcmFiles) -> str fails { Failure } {
+    let all = files.data ?? []
+    if all.len() == 0 { fail Failure { reason: "NetEase does not have this track" } }
+    let url = text(all[0].url)
+    if url.is_empty() { fail Failure { reason: "NetEase does not offer this track" } }
+    if all[0].free_trial_info is .Some(_) { fail Failure { reason: "NetEase only offers a trial clip" } }
+    secure(url)
+}
+
+/// The link to the lossless file. NetEase silently offers a lossy one when there is none.
+pub fn lossless_url(files: NcmFiles) -> str fails { Failure } {
+    let url = playable_url(files)?
+    let all = files.data ?? []
+    let kind = text(all[0].kind)
+    if kind != "flac" && kind != "FLAC" { fail Failure { reason: "NetEase has no lossless version, only $kind" } }
+    url
+}
+
+priv fn text(t: Option<str>) -> str { t.clone() ?? "" }
+
+priv fn cover_url(url: Option<str>) -> str {
+    let found = text(url)
+    if found.is_empty() { "" } else { "${secure(found)}?param=640y640" }
+}
+
+/// `2024-05-01`, or empty when unknown.
+pub fn release_date(ms: Option<i64>) -> str {
+    let at = ms ?? 0
+    if at <= 0 || at / DAY_MS >= LAST_DAY { return "" }
+    let day = (at + CHINA_OFFSET_MS) / DAY_MS
+    std.time.format_date(std.time.civil_from_days(day))
+}
+
+/// The id and name of the first artist.
+priv fn first_artist(artists: Option<Vec<NcmArtist>>) -> (str, str) {
+    match artists {
+        .Some(all) => if all.len() > 0 { ("${all[0].id}", text(all[0].name)) } else { ("0", "") }
+        .None => ("0", "")
+    }
+}
+
+pub fn NcmSong.to_track(s: NcmSong) -> Track {
+    let (album, album_id, cover): (str, str, str) = match s.album {
+        .Some(a) => (text(a.name), "${a.id}", cover_url(a.pic_url))
+        .None => ("", "", "")
+    }
+    let (artist_id, artist) = first_artist(s.artists)
+    Track {
+        id: "${s.id}"
+        title: text(s.name)
+        artist
+        artist_id
+        album
+        album_id
+        cover
+        track: s.number ?? 0
+        disc: std.num.max(std.num.parse_u64(text(s.disc)) ?? 1, 1)
+        duration: (s.duration ?? 0) / 1000
+        explicit: (s.mark ?? 0) & EXPLICIT_MARK != 0
+    }
+}
+
+pub fn NcmAlbum.to_album(a: NcmAlbum) -> Album {
+    let (artist_id, artist): (str, str) = match a.artist {
+        .Some(found) => if text(found.name).is_empty() { first_artist(a.artists) } else { ("${found.id}", text(found.name)) }
+        .None => first_artist(a.artists)
+    }
+    Album {
+        id: "${a.id}"
+        title: text(a.name)
+        artist
+        artist_id
+        released: release_date(a.publish_time)
+        cover: cover_url(a.pic_url)
+        copyright: text(a.company)
+    }
+}
+
+pub fn NcmAlbum.is_single(a: NcmAlbum) -> bool {
+    let kind = text(a.kind)
+    kind.contains("Single") || kind.starts_with("EP")
+}
+
+pub fn NcmArtist.to_artist(a: NcmArtist) -> Artist {
+    let picture = cover_url(a.pic_url)
+    Artist {
+        id: "${a.id}"
+        name: text(a.name)
+        cover: if picture.is_empty() { cover_url(a.square_url) } else { picture }
+    }
+}

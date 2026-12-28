@@ -1,0 +1,259 @@
+/// Suggestions from what someone listens to, as recorded on ListenBrainz. Its data is public, so a
+/// user name is enough.
+namespace bloinker
+
+@derive(std.Json)
+pub struct LbRecording {
+    pub artist_name: str = ""
+    pub track_name: str = ""
+    pub recording_mbid: Option<str> = .None
+    pub listen_count: u64 = 0
+}
+@derive(std.Json)
+pub struct LbArtist { pub artist_name: str = "", pub artist_mbid: Option<str> = .None, pub listen_count: u64 = 0 }
+@derive(std.Json)
+pub struct LbMapping { pub recording_mbid: Option<str> = .None }
+@derive(std.Json)
+pub struct LbPlayed { pub artist_name: str = "", pub track_name: str = "", pub mbid_mapping: Option<LbMapping> = .None }
+@derive(std.Json)
+pub struct LbListen { pub track_metadata: LbPlayed }
+@derive(std.Json)
+pub struct LbPayload {
+    pub recordings: Vec<LbRecording> = []
+    pub artists: Vec<LbArtist> = []
+    pub listens: Vec<LbListen> = []
+}
+@derive(std.Json)
+pub struct LbReply { pub payload: LbPayload }
+
+/// The statistics answer 204 without a body when nothing was counted yet, hence the plain responses.
+@derive(http.Api)
+pub service ListenBrainz {
+    @http.get(path: "/1/stats/user/{user}/recordings")
+    @http.query_params(range, count)
+    @http.headers(agent: "User-Agent")
+    fn top_recordings(user: str, range: str, count: u64, agent: str) -> http.Response
+
+    @http.get(path: "/1/stats/user/{user}/artists")
+    @http.query_params(range, count)
+    @http.headers(agent: "User-Agent")
+    fn top_artists(user: str, range: str, count: u64, agent: str) -> http.Response
+
+    @http.get(path: "/1/user/{user}/listens")
+    @http.query_params(count)
+    @http.headers(agent: "User-Agent")
+    fn listens(user: str, count: u64, agent: str) -> http.Response
+}
+
+@derive(std.Json)
+pub struct LbRecordingsAsk { pub recording_mbids: Vec<str>, pub algorithm: str }
+@derive(std.Json)
+pub struct LbArtistsAsk { pub artist_mbids: Vec<str>, pub algorithm: str }
+/// `score` counts how often the two are played together; `reference_mbid` is the one asked about.
+@derive(std.Json)
+pub struct LbSimilarRecording {
+    pub recording_name: Option<str> = .None
+    pub artist_credit_name: Option<str> = .None
+    pub score: f64 = 0.0
+    pub reference_mbid: Option<str> = .None
+}
+@derive(std.Json)
+pub struct LbSimilarArtist { pub name: Option<str> = .None, pub score: f64 = 0.0, pub reference_mbid: Option<str> = .None }
+
+@derive(http.Api)
+pub service ListenBrainzLabs {
+    @http.post(path: "/similar-recordings/json")
+    @http.body(ask)
+    @http.headers(agent: "User-Agent")
+    fn similar_recordings(ask: Vec<LbRecordingsAsk>, agent: str) -> Vec<LbSimilarRecording>
+
+    @http.post(path: "/similar-artists/json")
+    @http.body(ask)
+    @http.headers(agent: "User-Agent")
+    fn similar_artists(ask: Vec<LbArtistsAsk>, agent: str) -> Vec<LbSimilarArtist>
+}
+
+/// Where the outside data comes from. Tests put their own servers here.
+pub struct Outside {
+    pub musicbrainz: str = MUSICBRAINZ_URL
+    pub listenbrainz: str = "https://api.listenbrainz.org"
+    pub labs: str = "https://labs.api.listenbrainz.org"
+}
+
+priv const LIKE_RECORDINGS: str = "session_based_days_7500_session_300_contribution_5_threshold_15_limit_50_skip_30"
+priv const LIKE_ARTISTS: str = "session_based_days_7500_session_300_contribution_3_threshold_10_limit_100_filter_True_skip_30"
+priv const MAX_PER_ARTIST: u64 = 2
+priv const FEED_TRACKS: u64 = 50
+priv const FEED_ARTISTS: u64 = 20
+
+/// An artist to try, and whose fault that is.
+@derive(Eq, Show, View)
+@bloinker.View(tag: "li", class: "chip")
+pub struct Suggestion {
+    @bloinker.View(link: "/?q={name}&kind=artists") pub name: str
+    pub because: str
+}
+
+pub struct Feed { pub tracks: Vec<Wanted>, pub artists: Vec<Suggestion> }
+
+/// Something that was played, and how much that counts.
+priv struct Seed { mbid: str, name: str, weight: f64 }
+priv struct Candidate { key: str, title: str, artist: str, score: f64, because: str, best: f64 }
+
+priv fn lb_payload(reply: http.ClientResponse, user: str) -> LbPayload fails { Failure } {
+    match reply.status {
+        200 => {}
+        204 => return LbPayload {}
+        404 => fail Failure { reason: "ListenBrainz has no user called $user" }
+        _ => fail Failure { reason: "ListenBrainz answered ${reply.status}" }
+    }
+    let read = std.json.decode_bytes<LbReply>(reply.body) catch {
+        _ => fail Failure { reason: "ListenBrainz sent something unreadable" }
+    }
+    read.payload.clone()
+}
+
+priv fn first_of<T: std.Clone>(all: Vec<T>, count: u64) -> Vec<T> { [all[i].clone() for i in 0..std.num.min(count, all.len())] }
+
+priv fn weight_of(listens: u64) -> f64 { std.f64.ln(1.0 + listens.to_f64()) }
+
+priv fn song_key(artist: str, title: str) -> str { "${norm_artist(artist)}|${norm_title(title)}" }
+
+/// Adds what `seed` says about a candidate. `top` is the highest score of the seed, so that every
+/// seed counts from 0 to 1 before its weight.
+priv fn add_score(mut all: Vec<Candidate>, mut places: Map<str, u64>, seed: Seed, share: f64, key: str, title: str, artist: str) {
+    let score = seed.weight * share
+    let at = places.get(key) ?? all.len()
+    if at == all.len() {
+        places.insert(key.clone(), at)
+        all.push(Candidate { key: key.clone(), title: title.clone(), artist: artist.clone(), score: 0.0, because: "", best: -1.0 })
+    }
+    all[at].score += score
+    if score > all[at].best {
+        all[at].best = score
+        all[at].because = seed.name.clone()
+    }
+}
+
+/// Tries again when ListenBrainz is too busy to answer, which happens a lot.
+priv fn patiently<T: std.Clone>(op: || -> Result<T, http.ClientError> from {}) -> T fails { http.ClientError } {
+    let tries: u64 = 1
+    loop {
+        match op() {
+            .Ok(found) => return found.clone()
+            .Err(e) => if tries == 3 || !e.is_retryable() { fail e.clone() }
+        }
+        tries += 1
+    }
+}
+
+/// Songs and artists `user` does not play yet, but people with the same taste do.
+pub fn build_feed(user: str, from: Outside) -> Feed needs { Log, http.Call, std.sys.Stdio } fails { Failure } {
+    let api = ListenBrainz.Http.Client { base: from.listenbrainz.clone() }
+    let labs = ListenBrainzLabs.Http.Client { base: from.labs.clone() }
+    try {
+        let week = lb_payload(patiently({ => try api.top_recordings(user, "week", 30, AGENT) })?, user)?
+        let recent = lb_payload(patiently({ => try api.listens(user, 20, AGENT) })?, user)?
+        let week_artists = lb_payload(patiently({ => try api.top_artists(user, "week", 20, AGENT) })?, user)?
+        let ever = lb_payload(patiently({ => try api.top_recordings(user, "all_time", 1000, AGENT) })?, user)?
+        let ever_artists = lb_payload(patiently({ => try api.top_artists(user, "all_time", 500, AGENT) })?, user)?
+
+        let known: Set<str> = Set.new()
+        let seeds: Map<str, Seed> = Map.new()
+        // Without plays this week, all-time favourites say the most.
+        let favourites = if week.recordings.len() > 0 { week.recordings.clone() } else { first_of(ever.recordings, 30) }
+        for r in favourites {
+            let _ = known.insert(song_key(r.artist_name, r.track_name))
+            if r.recording_mbid is .Some(id) {
+                seeds.insert(id.clone(), Seed { mbid: id.clone(), name: "${r.artist_name} – ${r.track_name}", weight: weight_of(r.listen_count) })
+            }
+        }
+        for l in recent.listens {
+            let t = l.track_metadata
+            let _ = known.insert(song_key(t.artist_name, t.track_name))
+            let id = match t.mbid_mapping { .Some(m) => m.recording_mbid.clone() ?? "", .None => "" }
+            if !id.is_empty() && !seeds.contains(id) {
+                seeds.insert(id.clone(), Seed { mbid: id, name: "${t.artist_name} – ${t.track_name}", weight: 1.0 })
+            }
+        }
+        for r in ever.recordings { let _ = known.insert(song_key(r.artist_name, r.track_name)) }
+
+        let tracks: Vec<Wanted> = []
+        if seeds.len() > 0 {
+            let ask = LbRecordingsAsk { recording_mbids: seeds.keys(), algorithm: LIKE_RECORDINGS }
+            let similar = patiently({ => try labs.similar_recordings([ask.clone()], AGENT) })?
+            let tops: Map<str, f64> = Map.new()
+            for r in similar {
+                let from_seed = r.reference_mbid.clone() ?? ""
+                if r.score > (tops.get(from_seed) ?? 0.0) { tops.insert(from_seed, r.score) }
+            }
+            let found: Vec<Candidate> = []
+            let places: Map<str, u64> = Map.new()
+            for r in similar {
+                let title = r.recording_name.clone() ?? ""
+                let artist = r.artist_credit_name.clone() ?? ""
+                let key = song_key(artist, title)
+                if title.is_empty() || artist.is_empty() || known.contains(key) { continue }
+                let from_seed = r.reference_mbid.clone() ?? ""
+                if (try seeds.get(from_seed)) is .Ok(seed) {
+                    let top = tops.get(from_seed) ?? 1.0
+                    add_score(mut found, mut places, seed, r.score / top, key, title, artist)
+                }
+            }
+            found.sort_by { a, b => b.score.cmp(a.score) }
+            let per_artist: Map<str, u64> = Map.new()
+            for c in found {
+                if tracks.len() == FEED_TRACKS { break }
+                let artist = norm_artist(c.artist)
+                let count = per_artist.get(artist) ?? 0
+                if count >= MAX_PER_ARTIST { continue }
+                per_artist.insert(artist, count + 1)
+                tracks.push(Wanted { title: c.title.clone(), artists: [c.artist.clone()], reason: "Because of ${c.because}" })
+            }
+        }
+
+        let artists: Vec<Suggestion> = []
+        let known_artists: Set<str> = Set.new()
+        let artist_seeds: Map<str, Seed> = Map.new()
+        for a in ever_artists.artists { let _ = known_artists.insert(norm_artist(a.artist_name)) }
+        let favourite_artists = if week_artists.artists.len() > 0 { week_artists.artists.clone() } else { first_of(ever_artists.artists, 20) }
+        for a in favourite_artists {
+            let _ = known_artists.insert(norm_artist(a.artist_name))
+            if a.artist_mbid is .Some(id) {
+                artist_seeds.insert(id.clone(), Seed { mbid: id.clone(), name: a.artist_name.clone(), weight: weight_of(a.listen_count) })
+            }
+        }
+        if artist_seeds.len() > 0 {
+            let ask = LbArtistsAsk { artist_mbids: artist_seeds.keys(), algorithm: LIKE_ARTISTS }
+            let similar = patiently({ => try labs.similar_artists([ask.clone()], AGENT) })?
+            let tops: Map<str, f64> = Map.new()
+            for r in similar {
+                let from_seed = r.reference_mbid.clone() ?? ""
+                if r.score > (tops.get(from_seed) ?? 0.0) { tops.insert(from_seed, r.score) }
+            }
+            let found: Vec<Candidate> = []
+            let places: Map<str, u64> = Map.new()
+            for r in similar {
+                let name = r.name.clone() ?? ""
+                let key = norm_artist(name)
+                if name.is_empty() || known_artists.contains(key) { continue }
+                let from_seed = r.reference_mbid.clone() ?? ""
+                if (try artist_seeds.get(from_seed)) is .Ok(seed) {
+                    let top = tops.get(from_seed) ?? 1.0
+                    add_score(mut found, mut places, seed, r.score / top, key, "", name)
+                }
+            }
+            found.sort_by { a, b => b.score.cmp(a.score) }
+            for c in found {
+                if artists.len() < FEED_ARTISTS { artists.push(Suggestion { name: c.artist.clone(), because: "Like ${c.because}" }) }
+            }
+        }
+        Feed { tracks, artists }
+    } catch {
+        Failure { reason } => fail Failure { reason }
+        e => {
+            log("ListenBrainz: ${e.describe()}")
+            fail Failure { reason: "ListenBrainz did not answer properly. The log has the details." }
+        }
+    }
+}
