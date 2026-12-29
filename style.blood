@@ -82,8 +82,12 @@ summary{cursor:pointer;width:fit-content;margin-top:2.5rem}summary::marker{color
 /* The link around a cover is not a box of its own, so the cover keeps its place. */
 .open{display:contents}.hero :is(.title,.open){pointer-events:none}
 /* Covers are grey and made of squares, except where the mouse shines on them, or when their song plays. */
+/* Safari, and so every browser on an iPhone, places the dots of the pixel filters outside the picture, which
+   leaves nothing of it. There the covers stay sharp. Only that engine knows `hanging-punctuation`. */
+:root{--px2:url(#px2);--px3:url(#px3);--px5:url(#px5);--px9:url(#px9);--px17:url(#px17)}
+@supports (hanging-punctuation:first) or (font:-apple-system-body){:root{--px2: ;--px3: ;--px5: ;--px9: ;--px17: }}
 .cover{display:block;object-fit:cover;aspect-ratio:1;background:var(--hatch)}
-.card .cover{filter:url(#px3) grayscale(1) contrast(1.1)}.track .cover,.job .cover{filter:url(#px2) grayscale(1) contrast(1.1)}
+.card .cover{filter:var(--px3) grayscale(1) contrast(1.1)}.track .cover,.job .cover{filter:var(--px2) grayscale(1) contrast(1.1)}
 .track:has(.play[aria-pressed=true]) .cover,.hero .cover{filter:none}
 /* The flashlight: the script lays the real cover over the grey one, and this shows a circle of it with an edge of dots. */
 @property --lens{syntax:"<length>";inherits:false;initial-value:0px}
@@ -163,9 +167,9 @@ body:has(#player:not([hidden])){padding-bottom:5rem}body:has(#player:not([hidden
 .mark:hover b::after,button:hover::after,.yoinked::after,.play[aria-pressed=true]::after,nav a:hover::after,.search label:hover :checked+span::after{animation:tear .42s step-end infinite}
 /* New covers come into focus, from a few large squares to many small ones. */
 .card .cover{animation:develop .7s step-end}.track .cover{animation:focus .5s step-end}.hero .cover{animation:reveal .8s step-end}[data-poll] .cover,#queue .cover{animation:none}
-@keyframes develop{0%{filter:url(#px17) grayscale(1)}35%{filter:url(#px9) grayscale(1)}65%{filter:url(#px5) grayscale(1)}}
-@keyframes focus{0%{filter:url(#px9) grayscale(1)}45%{filter:url(#px5) grayscale(1)}}
-@keyframes reveal{0%{filter:url(#px17) grayscale(1)}35%{filter:url(#px9) grayscale(1)}65%{filter:url(#px5)}85%{filter:url(#px3)}}
+@keyframes develop{0%{filter:var(--px17) grayscale(1)}35%{filter:var(--px9) grayscale(1)}65%{filter:var(--px5) grayscale(1)}}
+@keyframes focus{0%{filter:var(--px9) grayscale(1)}45%{filter:var(--px5) grayscale(1)}}
+@keyframes reveal{0%{filter:var(--px17) grayscale(1)}35%{filter:var(--px9) grayscale(1)}65%{filter:var(--px5)}85%{filter:var(--px3)}}
 .lens{animation:open .25s ease-out}@keyframes open{from{--lens:0px}}
 /* A new page comes in from top to bottom. Lists that refresh themselves stay still. */
 main>h1,main>h2,main>.hero,main>.track,main>.sheet>.track,main>.albums>.card,main>form,main>.lead,main>.message{animation:appear .35s ease-out backwards}@keyframes appear{from{opacity:0;transform:translateY(.5rem)}}
