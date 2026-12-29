@@ -89,6 +89,10 @@ summary{cursor:pointer;width:fit-content;margin-top:2.5rem}summary::marker{color
 .cover{display:block;object-fit:cover;aspect-ratio:1;background:var(--hatch)}
 .card .cover{filter:var(--px3) grayscale(1) contrast(1.1)}.track .cover,.job .cover{filter:var(--px2) grayscale(1) contrast(1.1)}
 .track:has(.play[aria-pressed=true]) .cover,.hero .cover{filter:none}
+/* A finger has no hover, so holding it anywhere on an album lights the whole cover. Without the last rule, an
+   iPhone answers a resting finger with a preview of the link or by selecting the text. */
+.albums .card .cover{transition:filter .25s}.albums .card.touched .cover{filter:none}
+@media(hover:none){.albums .card,.albums .card a{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}}
 /* The flashlight: the script lays the real cover over the grey one, and this shows a circle of it with an edge of dots. */
 @property --lens{syntax:"<length>";inherits:false;initial-value:0px}
 .lens{position:absolute;object-fit:cover;pointer-events:none;--lens:var(--r);transition:--lens .2s ease-out;
@@ -221,6 +225,14 @@ document.addEventListener("pointermove", event => {
   if (!lens.isConnected) card.append(lens);
 }, { passive: true });
 document.documentElement.addEventListener("pointerleave", dim);
+// Touch events, because pointer events stop as soon as the page scrolls under the finger.
+let touched;
+function touch(event) {
+  touched?.classList.remove("touched");
+  touched = event.type === "touchstart" ? event.target.closest(".albums .card") : undefined;
+  touched?.classList.add("touched");
+}
+for (const type of ["touchstart", "touchend", "touchcancel"]) document.addEventListener(type, touch, { passive: true });
 // A yoink spatters: squares fly from the button and fall.
 function spatter(from) {
   from.classList.add("yoinked");
